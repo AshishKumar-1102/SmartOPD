@@ -2,11 +2,13 @@ import { lastDate, slots, slotCapacity, startTime } from "./schedule.ts";
 import { issue, verify } from "./captcha.ts";
 import {
   deliver,
+  deliveryEvents,
   subscription,
   type Settings,
   type Subscription,
 } from "./delivery.ts";
 import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from "jose";
+export { whatsappConfig } from "./delivery.ts";
 // Shared by the hosted Worker and the standalone Node server.
 export type Row = { id: string; revision: number; value: string };
 export type Store = {
@@ -83,6 +85,8 @@ export type Visit = Progress &
   Clinical & {
     fee?: Payment;
     email?: string;
+    whatsappOptInAt?: number;
+    twoAheadSent?: boolean;
     subscription?: Subscription;
     key: string;
     number: number;
@@ -158,6 +162,7 @@ export type Snapshot = {
   history?: Note[];
   pushKey?: string;
   mailReady?: boolean;
+  whatsappReady?: boolean;
   ownerRequired?: boolean;
   setupConfigured?: boolean;
   doctors: Summary[];
@@ -1050,6 +1055,11 @@ export async function tick(store: Store) {
   await readQueues(store);
 }
 async function commitQueue(store: Store, row: Row, before: Queue, q: Queue) {
+  // Claim the alert in the same revision as the position change. Only the
+  // winning writer may send, even on retries, resume or priority reordering.
+  const events = deliveryEvents(before, q);
+  for (const event of events)
+    if (event.twoAhead) event.visit.twoAheadSent = true;
   const json = JSON.stringify(q);
   if (new TextEncoder().encode(json).length > 1850000)
     throw new ClinicError(
@@ -1057,7 +1067,7 @@ async function commitQueue(store: Store, row: Row, before: Queue, q: Queue) {
       409,
     );
   if (!(await store.commit(row.id, row.revision, json))) return false;
-  await deliver(store, before, q, row.revision + 1);
+  await deliver(store, q, row.revision + 1, events);
   if (store.files && before.round !== q.round) {
     const ids = before.visits.flatMap((v) =>
       (v.files || []).map((file) => file.id),
@@ -1337,6 +1347,10 @@ async function mutate(
           : {}),
         subscription:
           action === "book" ? subscription(data.subscription) : undefined,
+        whatsappOptInAt:
+          action === "book" && data.whatsapp === true && store.config?.whatsapp
+            ? Date.now()
+            : undefined,
         email:
           action === "book" &&
           user?.role === "patient" &&
@@ -1531,6 +1545,8 @@ async function mutate(
           { age: ticket.age, gender: ticket.gender, ...data },
           ticket.source === "online" && ticket.age !== undefined,
         );
+        // A patient's permission applies only to the number they entered.
+        if (ticket.phone !== details.phone) delete ticket.whatsappOptInAt;
         Object.assign(ticket, details);
         log(q, "Edited patient details", user, ticket);
         break;
@@ -2046,6 +2062,7 @@ export async function handleClinic(
     if (result.ownerRequired) result.setupConfigured = cfg?.setupConfigured;
     result.pushKey = cfg?.VAPID_PRIVATE ? cfg.VAPID_PUBLIC : undefined;
     result.mailReady = !!(cfg?.RESEND_API_KEY && cfg.RESEND_FROM);
+    result.whatsappReady = !!cfg?.whatsapp;
     if (session.user?.role === "patient" && data.portal !== "display")
       result.history = await history(store, session.user.id);
     return send(result);

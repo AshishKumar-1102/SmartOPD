@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { generateKeyPairSync, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,13 +9,14 @@ import { unstable_startWorker as startWorker } from "wrangler";
 const key = () => randomUUID().replaceAll("-", "");
 const setupKey = key();
 
-async function start(persist) {
+async function start(persist, bindings = {}, outboundService) {
   const worker = await startWorker({
     config: "wrangler.jsonc",
     sendMetrics: false,
     envFiles: [],
-    bindings: { OPD_SETUP_KEY: { type: "plain_text", value: setupKey } },
+    bindings: { OPD_SETUP_KEY: { type: "plain_text", value: setupKey }, ...bindings },
     dev: {
+      outboundService,
       persist,
       remote: false,
       watch: false,
@@ -84,6 +85,53 @@ test("Workers serves the app, protects setup and routes API requests to D1", asy
     email: "staff@example.test", password: key(),
   };
   await success(await site.post(account));
+});
+
+test("Worker sends an encrypted two-ahead push with WhatsApp disabled", async (t) => {
+  const pair = () => {
+    const k = generateKeyPairSync("ec", { namedCurve: "prime256v1" })
+      .privateKey.export({ format: "jwk" });
+    const raw = Buffer.concat([
+      Buffer.from([4]), Buffer.from(k.x, "base64url"), Buffer.from(k.y, "base64url"),
+    ]);
+    return { publicKey: raw.toString("base64url"), privateKey: k.d };
+  };
+  const server = pair();
+  const calls = [];
+  const site = await start(false, {
+    VAPID_PUBLIC: { type: "plain_text", value: server.publicKey },
+    VAPID_PRIVATE: { type: "plain_text", value: server.privateKey },
+  }, async (request) => {
+    calls.push({
+      url: request.url,
+      urgency: request.headers.get("urgency"),
+      encoding: request.headers.get("content-encoding"),
+      body: Buffer.from(await request.arrayBuffer()),
+    });
+    return new Response(null, { status: 201 });
+  });
+  t.after(site.stop);
+  const data = await success(await site.post({ action: "read" }));
+  assert.equal(data.whatsappReady, false);
+  assert.equal(data.pushKey, server.publicKey);
+  assert.ok(!JSON.stringify(data).includes(server.privateKey));
+  const { code, round } = data.doctors.find((q) => q.code === "DOC103");
+  const endpoint = "https://fcm.googleapis.com/fcm/send/worker-test";
+  const booked = await success(await site.post({
+    action: "book", code, round, name: "Demo Visitor", phone: "9876543210",
+    gender: "Other", age: 28, key: key(), whatsapp: true,
+    subscription: {
+      endpoint,
+      keys: { auth: Buffer.alloc(16, 3).toString("base64url"), p256dh: pair().publicKey },
+    },
+  }));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, endpoint);
+  assert.equal(calls[0].urgency, "high");
+  assert.equal(calls[0].encoding, "aes128gcm");
+  assert.ok(calls[0].body.length > 80);
+  assert.ok(!calls[0].body.includes("Demo Visitor"));
+  assert.ok(!JSON.stringify(booked).includes(endpoint));
 });
 
 test("D1 preserves simultaneous bookings and private reports across a Worker restart", async (t) => {

@@ -144,6 +144,7 @@ export function DoctorPicker({
 export type Booking = {
   name: string;
   phone: string;
+  whatsapp?: boolean;
   age?: number;
   gender?: string;
   key: string;
@@ -209,6 +210,7 @@ export function UrgentHelp({ t }: { t: Tr }) {
 }
 export function BookingForm({
   walk = false,
+  whatsappReady = false,
   queue,
   busy,
   disabled,
@@ -216,6 +218,7 @@ export function BookingForm({
   submit,
 }: {
   walk?: boolean;
+  whatsappReady?: boolean;
   queue?: Summary;
   busy: boolean;
   disabled: boolean;
@@ -295,6 +298,7 @@ export function BookingForm({
             );
           const info = {
             ...(queue && !emergency ? { visitDate: day, slot } : {}),
+            ...(!walk && whatsappReady && { whatsapp: form.has("whatsapp") }),
             name: name.trim(),
             phone: digits,
             age: age ? Number(age) : undefined,
@@ -352,6 +356,15 @@ export function BookingForm({
             />
           </span>
         </label>
+        {!walk && whatsappReady && (
+          <label className="whatsapp-opt">
+            <input type="checkbox" name="whatsapp" key={phone} />
+            {t(
+              "This is my WhatsApp number. Send me one SmartOPD message when 2 patients are ahead.",
+              "यह मेरा WhatsApp नंबर है। 2 मरीज़ आगे होने पर मुझे SmartOPD से एक संदेश भेजें।",
+            )}
+          </label>
+        )}
         <Demographics t={t} required={!walk} />
         {queue && (
           <div className="booking-schedule">

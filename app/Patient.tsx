@@ -5,7 +5,6 @@ import type { Note } from "../lib/clinic";
 import type { Run } from "./controls";
 import React, { useState } from "react";
 import {
-  Bell,
   BellRing,
   Check,
   Clock3,
@@ -13,7 +12,6 @@ import {
   ListOrdered,
   Ticket as TicketIcon,
   UsersRound,
-  Volume2,
 } from "lucide-react";
 import { ClinicDrawing } from "./Artwork";
 import { turn } from "../lib/turn";
@@ -201,6 +199,7 @@ export function QueueCard({
 }
 export function BookCard({
   children,
+  whatsappReady,
   q,
   t,
   busy,
@@ -213,6 +212,7 @@ export function BookCard({
   submit: (details: Booking) => Promise<boolean>;
   offline: boolean;
   children?: React.ReactNode;
+  whatsappReady?: boolean;
 }) {
   return (
     <section id="ticket" className="card book-card">
@@ -241,6 +241,7 @@ export function BookCard({
       {children}
       <BookingForm
         queue={q}
+        whatsappReady={whatsappReady}
         key={q.code}
         busy={busy}
         t={t}
@@ -255,7 +256,9 @@ export function stateLabel(q: Summary, visit: Ticket, t: Tr) {
   if (visit.status === "service")
     return (visit.serviceCalled ? "Proceed to " : "Waiting · ") + visit.stage;
   if (visit.status === "missed") return t("Missed call", "बारी छूट गई");
-  if (turn(q, visit) === "three")
+  const moment = turn(q, visit);
+  if (moment === "two") return t("2 patients ahead", "2 मरीज़ आगे हैं");
+  if (moment === "three")
     return t("3 patients ahead", "3 मरीज़ आगे हैं");
   if (visit.status === "called")
     return visit.responded
@@ -268,7 +271,7 @@ export function stateLabel(q: Summary, visit: Ticket, t: Tr) {
   if (visit.status === "cancelled")
     return t("Token cancelled", "टोकन रद्द हुआ");
   if (visit.status === "skipped") return t("Token skipped", "टोकन छूट गया");
-  if (turn(q, visit) === "next") return t("You’re next", "अगली बारी आपकी है");
+  if (moment === "next") return t("You’re next", "अगली बारी आपकी है");
   if (q.paused) return t("Queue paused", "कतार रुकी हुई है");
   return q.waiting.indexOf(visit.number) < q.threshold
     ? t("Get ready", "तैयार रहें")
@@ -283,8 +286,7 @@ export function MyTicket({
   t,
   cancel,
   other,
-  sound,
-  toggleSound,
+  soundControl,
 }: {
   visit: Ticket;
   run: Run;
@@ -294,8 +296,7 @@ export function MyTicket({
   t: Tr;
   cancel: () => void;
   other: () => void;
-  sound: boolean;
-  toggleSound: () => void;
+  soundControl: React.ReactNode;
 }) {
   const called = visit.status === "called",
     skipped = visit.status === "skipped" || visit.status === "missed";
@@ -361,6 +362,7 @@ export function MyTicket({
                         t(" min left", " मिनट बाकी")}
           </p>
         )}
+      {soundControl}
       <PatientCare
         v={visit}
         q={q}
@@ -371,12 +373,6 @@ export function MyTicket({
       />
       <Receipt visit={visit} q={q} t={t} />
       <div className="row spread actions">
-        <button className="text" onClick={toggleSound}>
-          {sound ? <Volume2 /> : <Bell />}
-          {sound
-            ? t("Sound on", "ध्वनि चालू")
-            : t("Enable sound", "ध्वनि चालू करें")}
-        </button>
         {["waiting", "skipped", "scheduled"].includes(visit.status) && (
           <button className="text danger" onClick={cancel}>
             {t("Cancel token", "टोकन रद्द करें")}
@@ -389,6 +385,7 @@ export function MyTicket({
 export function AllTokens({
   notes,
   alerts,
+  soundControl,
   visits,
   doctors,
   t,
@@ -401,6 +398,7 @@ export function AllTokens({
   visits: Ticket[];
   notes: Note[];
   alerts: React.ReactNode;
+  soundControl: React.ReactNode;
   doctors: Summary[];
   t: Tr;
   open: (v: Ticket) => void;
@@ -427,6 +425,7 @@ export function AllTokens({
           "इस ब्राउज़र पर मौजूदा और आगामी टोकन। दूसरे डिवाइस पर देखने के लिए निजी कोड सेव करें।",
         )}
       </p>
+      {soundControl}
       {!visits.length && (
         <div className="card blank">
           <ListOrdered size={38} />
@@ -502,13 +501,13 @@ export function Help({ q, t }: { q: Summary; t: Tr }) {
     [
       t("How will I know it’s my turn?", "बारी आने पर कैसे पता चलेगा?"),
       t(
-        "You’ll see an alert with 3 patients ahead, another when you’re next, and a final call. The early “Get ready” label applies to the next ",
-        "यह पेज खुला रखें। जब आप अगले ",
+        "We alert you with 3 and 2 patients ahead, when you’re next and when called. The count includes the current visit. The “Get ready” label applies to the next ",
+        "3 और 2 मरीज़ आगे होने पर, अगली बारी आने पर और बुलाए जाने पर अलर्ट मिलेंगे। अभी चल रहा परामर्श भी गिना जाता है। जब आप अगले ",
       ) +
         q.threshold +
         t(
-          " patients. Enable alerts for push notifications on supported devices. Keep the page open for sound and in-page alerts.",
-          " मरीज़ों में होंगे तो “तैयार रहें” दिखेगा। अगली बारी आपकी होने पर अलग अलर्ट दिखेगा। ब्राउज़र अलर्ट के लिए पेज खुला रखें।",
+          " patients. Choose Enable alerts for browser notifications. Turn on Queue sound and keep this page open to hear a high tone with 2 patients ahead.",
+          " मरीज़ों में होंगे तो “तैयार रहें” दिखेगा। ब्राउज़र अलर्ट चालू करें। 2 मरीज़ आगे होने पर बीप सुनने के लिए कतार की ध्वनि चालू करें और यह पेज खुला रखें।",
         ),
     ],
     [

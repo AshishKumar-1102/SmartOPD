@@ -2019,6 +2019,52 @@ h1,
   border-color: #ba966b;
   background: #faf4ec;
 }
+.queue-sound {
+  display: flex;
+  width: 100%;
+  gap: 12px;
+  margin: 16px 0;
+  padding: 13px 15px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #f7faf9;
+  color: var(--strong);
+  text-align: left;
+}
+.queue-sound[aria-checked="true"] {
+  background: var(--pale);
+  border-color: #95c7b8;
+}
+.queue-sound small {
+  display: block;
+  font-size: 0.825rem;
+  font-weight: 450;
+  line-height: 1.45;
+  margin-top: 3px;
+  color: var(--muted);
+}
+.sound-switch {
+  flex: none;
+  margin-left: auto;
+  border-radius: 20px;
+  padding: 3px;
+  width: 40px;
+  background: #768783;
+}
+.sound-switch::after {
+  content: "";
+  display: block;
+  width: 17px;
+  height: 17px;
+  border-radius: 50%;
+  background: #fff;
+}
+.queue-sound[aria-checked="true"] .sound-switch {
+  background: var(--brand);
+}
+.queue-sound[aria-checked="true"] .sound-switch::after {
+  transform: translateX(17px);
+}
 .pair {
   margin-top: 0;
   gap: 26px;
@@ -3397,6 +3443,21 @@ header .staff-button svg {
 .book-card .form input,
 .form.booking-form label {
   font-size: 1rem;
+}
+.form.booking-form .whatsapp-opt {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  font-size: 0.875rem;
+  font-weight: 470;
+}
+.form.booking-form .whatsapp-opt input {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  min-height: 0;
+  margin: 2px 0 0;
+  accent-color: var(--brand);
 }
 .emergency-block {
   text-align: center;

@@ -442,7 +442,28 @@ async function buildPushPayload(message2, subscription2, vapid) {
   };
 }
 
+// lib/turn.ts
+function waitingTurn(index, serving) {
+  if (index < 0) return null;
+  if (index === 0) return "next";
+  const ahead = index + Number(serving);
+  if (ahead === 2) return "two";
+  if (ahead === 3) return "three";
+  return null;
+}
+
 // lib/delivery.ts
+function whatsappConfig(env) {
+  const {
+    TWILIO_ACCOUNT_SID: account,
+    TWILIO_AUTH_TOKEN: token,
+    TWILIO_WHATSAPP_FROM: from,
+    TWILIO_WHATSAPP_CONTENT_SID: template
+  } = env;
+  const limit = Number(env.TWILIO_WHATSAPP_DAILY_LIMIT);
+  if (!account || !/^AC[0-9a-f]{32}$/i.test(account) || !token || !from || !/^\+[1-9]\d{6,14}$/.test(from) || !template || !/^HX[0-9a-f]{32}$/i.test(template) || !Number.isSafeInteger(limit) || limit < 1) return;
+  return { account, token, from, template, limit };
+}
 function subscription(value) {
   try {
     const s = value, u = new URL(s.endpoint);
@@ -465,13 +486,12 @@ function subscription(value) {
 }
 function positions(q) {
   const map = /* @__PURE__ */ new Map();
-  let ahead = q.visits.some((t) => t.status === "called") ? 1 : 0, i = 0;
+  const serving = q.visits.some((t) => t.status === "called");
+  let i = 0;
   for (const t of q.visits) {
     if (t.status === "waiting" && !q.paused) {
-      if (i === 0) map.set(t.key, "next");
-      else if (ahead === 3) map.set(t.key, "three");
-      i++;
-      ahead++;
+      const moment = waitingTurn(i++, serving);
+      if (moment) map.set(t.key, moment);
     }
     if (t.status === "called")
       map.set(t.key, t.recalls ? "recall" + t.recalls : "called");
@@ -487,42 +507,63 @@ function deliveryEvents(before, after) {
   );
   const result = [];
   for (const v of [...after.visits, ...after.reservations || []]) {
-    if (v.sample || !v.subscription && !v.email) continue;
+    if (v.sample || !v.subscription && !v.email && !v.whatsappOptInAt) continue;
     const k = b.get(v.key), book = !prior.has(v.key);
     if (!book && (!k || k === a.get(v.key))) continue;
-    const text = v.status === "scheduled" ? "Scheduled for " + v.visitDate + " at " + v.slot + " IST." : k === "next" ? "You are next in line." : k === "three" ? "3 patients ahead. Please get ready." : k === "called" ? "It is your turn." : k === "missed" ? "Missed call. Please contact reception." : k === "desk" ? "Your service desk is ready." : k === "routed" ? "Your next stop is ready to track." : k?.startsWith("recall") ? "Please come to the room. Recall " + v.recalls + " of 2." : "";
+    if (k === "two" && v.twoAheadSent) continue;
+    const text = v.status === "scheduled" ? "Scheduled for " + v.visitDate + " at " + v.slot + " IST." : k === "next" ? "You are next in line." : k === "two" || k === "three" ? (k === "two" ? "2" : "3") + " patients ahead. Please get ready." : k === "called" ? "It is your turn." : k === "missed" ? "Missed call. Please contact reception." : k === "desk" ? "Your service desk is ready." : k === "routed" ? "Your next stop is ready to track." : k?.startsWith("recall") ? "Please come to the room. Recall " + v.recalls + " of 2." : "";
     result.push({
       visit: v,
+      twoAhead: k === "two",
       kind: book ? "booked" : k,
       message: ("Token #" + String(v.number).padStart(3, "0") + (book ? " booked. " : " \xB7 ") + text + (v.status === "service" ? "" : " Room " + after.room)).trim()
     });
   }
   return result;
 }
+async function reserve(store, id, limit) {
+  for (let i = 0; i < 5; i++) {
+    const row = await store.read(id), count = Number(row?.value || 0);
+    if (count >= limit) return false;
+    if (await store.commit(id, row?.revision || 0, String(count + 1))) return true;
+  }
+  return false;
+}
 async function reserveEmail(store) {
   const day = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
-  for (const [id, limit] of [
-    ["mail:" + day, 90],
-    ["mail:" + day.slice(0, 7), 2600]
-  ]) {
-    let reserved = false;
-    for (let i = 0; i < 5; i++) {
-      const row = await store.read(id), count = Number(row?.value || 0);
-      if (count >= limit) return false;
-      if (await store.commit(id, row?.revision || 0, String(count + 1))) {
-        reserved = true;
-        break;
-      }
-    }
-    if (!reserved) return false;
-  }
-  return true;
+  return await reserve(store, "mail:" + day, 90) && await reserve(store, "mail:" + day.slice(0, 7), 2600);
 }
-async function deliver(store, before, after, rev) {
+async function sendWhatsApp(store, cfg, visit) {
+  if (!/^[6-9]\d{9}$/.test(visit.phone)) return;
+  const day = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+  if (!await reserve(store, "whatsapp:" + day, cfg.limit)) return;
+  const response = await fetch(
+    "https://api.twilio.com/2010-04-01/Accounts/" + cfg.account + "/Messages.json",
+    {
+      method: "POST",
+      redirect: "manual",
+      signal: AbortSignal.timeout(4500),
+      headers: { Authorization: "Basic " + btoa(cfg.account + ":" + cfg.token) },
+      body: new URLSearchParams({
+        From: "whatsapp:" + cfg.from,
+        To: "whatsapp:+91" + visit.phone,
+        ContentSid: cfg.template,
+        ContentVariables: JSON.stringify({
+          "1": String(visit.number).padStart(3, "0")
+        }),
+        ValidityPeriod: "60"
+      })
+    }
+  );
+  if (!response.ok) throw Error("WhatsApp request declined");
+}
+async function deliver(store, after, rev, events) {
   const cfg = store.config;
   if (!cfg) return;
   const work = [];
-  for (const { visit: v, kind, message: message2 } of deliveryEvents(before, after)) {
+  for (const { visit: v, kind, message: message2, twoAhead } of events) {
+    if (twoAhead && v.whatsappOptInAt && cfg.whatsapp)
+      work.push(sendWhatsApp(store, cfg.whatsapp, v));
     const sub = subscription(v.subscription);
     if (sub && cfg.VAPID_PUBLIC && cfg.VAPID_PRIVATE) {
       const vapid = {
@@ -535,16 +576,21 @@ async function deliver(store, before, after, rev) {
           const data = JSON.stringify({
             title: "SmartOPD",
             body: message2,
+            twoAhead,
             tag: "opd-" + after.code + "-" + (v.visitDate || after.date) + "-" + v.number
           });
           const payload = await buildPushPayload(
-            { data, options: { ttl: 180 } },
+            {
+              data,
+              options: twoAhead ? { ttl: 60, urgency: "high" } : { ttl: 180 }
+            },
             sub,
             vapid
           );
           const response = await fetch(sub.endpoint, {
             ...payload,
-            redirect: "error",
+            // Reject 3xx through response.ok without forwarding credentials.
+            redirect: "manual",
             signal: AbortSignal.timeout(4500)
           });
           if (!response.ok) throw Error("Push service declined notification");
@@ -557,7 +603,7 @@ async function deliver(store, before, after, rev) {
           if (!await reserveEmail(store)) throw Error("Email cap reached");
           const res = await fetch("https://api.resend.com/emails", {
             method: "POST",
-            redirect: "error",
+            redirect: "manual",
             signal: AbortSignal.timeout(4500),
             headers: {
               Authorization: "Bearer " + cfg.RESEND_API_KEY,
@@ -2008,6 +2054,9 @@ async function tick(store) {
   await readQueues(store);
 }
 async function commitQueue(store, row, before, q) {
+  const events = deliveryEvents(before, q);
+  for (const event of events)
+    if (event.twoAhead) event.visit.twoAheadSent = true;
   const json = JSON.stringify(q);
   if (new TextEncoder().encode(json).length > 185e4)
     throw new ClinicError(
@@ -2015,7 +2064,7 @@ async function commitQueue(store, row, before, q) {
       409
     );
   if (!await store.commit(row.id, row.revision, json)) return false;
-  await deliver(store, before, q, row.revision + 1);
+  await deliver(store, q, row.revision + 1, events);
   if (store.files && before.round !== q.round) {
     const ids = before.visits.flatMap(
       (v) => (v.files || []).map((file) => file.id)
@@ -2228,6 +2277,7 @@ async function mutate(store, data, user, role) {
         ...details,
         ...emergency ? { priority: "Emergency", emergencyRequested: true } : {},
         subscription: action === "book" ? subscription(data.subscription) : void 0,
+        whatsappOptInAt: action === "book" && data.whatsapp === true && store.config?.whatsapp ? Date.now() : void 0,
         email: action === "book" && user?.role === "patient" && user.google && data.mail === true && store.config?.RESEND_API_KEY && store.config.RESEND_FROM ? user.email : void 0,
         owner: action === "book" && user?.role === "patient" ? user.id : void 0,
         number: serial,
@@ -2373,6 +2423,7 @@ async function mutate(store, data, user, role) {
           { age: ticket.age, gender: ticket.gender, ...data },
           ticket.source === "online" && ticket.age !== void 0
         );
+        if (ticket.phone !== details.phone) delete ticket.whatsappOptInAt;
         Object.assign(ticket, details);
         log(q, "Edited patient details", user, ticket);
         break;
@@ -2777,6 +2828,7 @@ async function handleClinic(req, store, local = false) {
     if (result.ownerRequired) result.setupConfigured = cfg?.setupConfigured;
     result.pushKey = cfg?.VAPID_PRIVATE ? cfg.VAPID_PUBLIC : void 0;
     result.mailReady = !!(cfg?.RESEND_API_KEY && cfg.RESEND_FROM);
+    result.whatsappReady = !!cfg?.whatsapp;
     if (session.user?.role === "patient" && data.portal !== "display")
       result.history = await history(store, session.user.id);
     return send(result);
@@ -2794,5 +2846,6 @@ export {
   googleProof,
   handleClinic,
   tick,
-  today
+  today,
+  whatsappConfig
 };

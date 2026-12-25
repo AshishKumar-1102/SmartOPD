@@ -79,7 +79,8 @@ A scheduled token appears in **My tokens** and in the assigned team's **Schedule
 
 1. Book in a private browser. The **My tokens** page uses a private browser cookie to retrieve bookings and history for up to 90 days from the last booking. Save your private tracking code. Anyone with it can track, hold, acknowledge or cancel that visit. The code cannot unlock reports or history.
 2. Use **Install app** in the footer. If there is no browser prompt, use Install from your browser menu or Share → Add to Home Screen on iPhone. Launch the installed app and choose **Enable alerts**. Accept the browser permission. Use the same device and browser throughout a visit.
-3. An opt-in Web Push subscription can receive a generic token and room notification after the page closes. It is sent on booking, at three patients ahead, next in line, when called, on recalls and on service changes. The count includes a patient in consultation. Each ticket keeps its latest subscribed device. Delivery depends on browser, network, permission and OS settings. A fully stopped desktop browser may not receive it. Keep the page open for the sound and on-screen fallback. The offline screen never caches visits.
+3. Turn on **Queue sound** on the booking form, ticket or **My tokens** screen to preview three high beeps. Keep that page open for the custom tone. It plays when exactly two patients are ahead, including anyone currently in consultation. The app uses actual queue order, so cancellations, priorities and scheduled arrivals count. Repeated refreshes and a pause followed by a resume do not resend the two-ahead push.
+   **Enable alerts** separately for background Web Push. Notifications cover booking, three and two patients ahead, next in line, calls, recalls and service changes. The two-ahead push requests high priority and vibration. Each ticket keeps its latest subscribed device. Browser permissions, network and device sound settings affect delivery. The offline screen never caches visits.
 4. Choose **Hold my spot** once to let the next two waiting patients go first. Two patients must be behind you. Priority tokens cannot be placed on hold. After a call use **I’m here** to acknowledge it.
 5. In the original booking browser, open **Reports for your doctor** on the active token. Upload up to three PDF, JPG or PNG files, 4 MB each. The booking browser, assigned doctor and administrator can download them. Files expire on reset or the next daily rollover. Documents are checked by signature and size. There is no malware scanner.
 6. Open **My tokens → Visit history** to view, download or print saved summaries. Up to 200 recent summaries per browser survive daily resets. Choose **Clear visits from this browser** to remove access without cancelling a token. Download summaries first. Clearing cookies also loses access to reports and history.
@@ -88,7 +89,7 @@ A scheduled token appears in **My tokens** and in the assigned team's **Schedule
 
 - **Entrance QR** produces a printable poster for the selected consulting room. Use the hosted version for phones. A local address on your laptop points to that same laptop. **Scan token** uses the camera or a pasted tracking code. A check-in after the call also confirms arrival.
 - Open the ticket icon on a row to assign priority, correct details, record the fee or share a private tracking link. The **Emergency review** alert lists requests across rooms. Open one and choose a priority to confirm or change it. Confirmed emergencies go first, then patient emergency requests, then other priorities. Senior citizen and pregnancy priorities keep their relative order. The current consultation is never interrupted. Only team screens show the clinical priority reason. A patient sees their own request while it awaits review.
-- Select Cash, UPI or Pending and enter a whole-rupee amount. Print a receipt for a confirmed payment or a statement for Pending. This is a record only. No payment gateway is involved. WhatsApp, SMS and email buttons prepare a draft for the operator. Confirm the recipient before sending. The site does not pay for SMS or send an automatic WhatsApp message.
+- Select Cash, UPI or Pending and enter a whole-rupee amount. Print a receipt for a confirmed payment or a statement for Pending. This is a record only. No payment gateway is involved. WhatsApp, SMS and email buttons prepare a draft for the operator. Confirm the recipient before sending. These manual controls are separate from the optional WhatsApp reminder.
 - **Service queues** lists Blood Test, ECG, X-Ray and Pharmacy within the selected doctor’s queue. Call and finish each patient in order. The original token stays with them.
 - **Daily analytics** excludes demonstration visits and counts wait from queue entry to first call. The hourly chart includes visits booked today for another date. Resetting a queue clears its daily figures. **Audit log** searches recent changes by operator, queue, token or action. It displays up to 200 matching events from a bounded rolling log. It is not a regulatory audit archive.
 
@@ -99,18 +100,36 @@ A scheduled token appears in **My tokens** and in the assigned team's **Schedule
 - The desktop server checks timers every five seconds. Hosted timers advance on clinic requests. Leave the staff, doctor or display tab active for timely automatic recalls. Closing every clinic screen can defer the next check.
 - Open **Reports, prescription & routing**. Save diagnosis, medicines, dosage, notes and follow-up date before finishing. Download the PDF or print it. To send the same token onward select the destination and **Finish & route**.
 
+### Optional WhatsApp reminder
+
+WhatsApp is **off by default**. No SMS is sent automatically. The sound, on-screen and Web Push alerts work independently, even if the patient has no WhatsApp account or delivery fails.
+
+To enable WhatsApp later, connect an approved Twilio WhatsApp sender and [approved utility template](https://www.twilio.com/docs/content/send-templates-created-with-the-content-template-builder). Use one variable for the token number, for example `SmartOPD token #{{1}} has 2 patients ahead. Please get ready.` The message omits the patient's name, medical details and private tracking link. Provider fees can apply.
+
+Set these five values as Cloudflare Worker secrets, or server environment variables for the desktop server. Keep them out of Git and the frontend.
+
+| Setting | Value |
+| --- | --- |
+| `TWILIO_ACCOUNT_SID` | Twilio account SID starting with AC |
+| `TWILIO_AUTH_TOKEN` | Private account authentication token |
+| `TWILIO_WHATSAPP_FROM` | Approved sender number in international format with + and country code |
+| `TWILIO_WHATSAPP_CONTENT_SID` | Approved template SID starting with HX |
+| `TWILIO_WHATSAPP_DAILY_LIMIT` | Positive integer cap on attempts per UTC day. Omit or set to 0 to disable. |
+
+Once configured, the patient booking form offers an unchecked consent box for one message to the same Indian mobile number entered for that visit. Changing that number clears consent. Walk-ins and previous bookings are excluded. [Twilio checks WhatsApp availability during sending](https://www.twilio.com/docs/whatsapp/best-practices-and-faqs). The checkbox is self-confirmation and does not verify phone ownership. Use consenting test recipients only. Add phone verification and abuse controls before enabling paid sends for unrestricted public bookings.
+
 ### Optional automatic email
 
 An email sender is not included. A dedicated free Resend account with a verified sender is needed. Do not enable paid overages. Keep credentials in local environment settings. Set RESEND_API_KEY and RESEND_FROM to the sending key and the verified address. For the hosted site use the same two names as server-side secrets, then deploy. Never put the key into frontend files or the ZIP.
 
 In the local edition, set those variables before starting the server. Email opt-in only applies to surviving Google-verified patient sessions from the previous version. New patient bookings use browser alerts or the reception sharing options. The server limits attempts to 90 per UTC day and 2,600 per calendar month. Provider limits still apply. Tests use mocked delivery endpoints and never send to patients.
 
-The first local start creates private Web Push keys in data/push.json. Keep these keys and the local reports folder private. The local server must be running to send alerts. Set VAPID_PRIVATE and VAPID_PUBLIC as Worker secrets to enable optional Web Push on the hosted service.
+The first local start creates private Web Push keys in data/push.json. Keep these keys and the local reports folder private. The local server must be running to send alerts. The hosted service uses separate VAPID_PRIVATE and VAPID_PUBLIC Worker secrets. Keep the private backup in `.env.webpush.json` out of Git and shared copies. Retain the same key pair on future deployments so existing subscriptions keep working.
 
 ## A short demonstration
 
 - Choose **Patient**. Choose a hospital and doctor, then book with sample details. Fill in all four fields. Try a separate emergency booking and review the priority in Staff.
-- Copy the private code. Choose **Enable alerts** and allow browser notifications if wanted. Choose **Enable sound** on the token for a chime. Keep the patient tab open. The browser stores preferences and receipt keys on the current device. Anyone with the code can see that visit and cancel a waiting or skipped token.
+- Copy the private code. Choose **Enable alerts** and allow browser notifications if wanted. Turn on **Queue sound** and keep the patient tab open. The browser stores preferences and receipt keys on the current device. Anyone with the code can see that visit and cancel a waiting or skipped token.
 - Open the same address in a second tab. In **Staff portal**, choose the same doctor. Use **Finish & call next** to complete the active visit and call the first waiting patient. Use **Finish** to end the last visit. The patient tab shows the new position. Stop when your token is first on the waiting list. Look for **You’re next in line**. Call once more to see **It’s your turn** and the room number. Both notices work on the page without browser permission. Queue notifications omit patient names and clinical details. Background timers can be delayed by the device. Web Push can work when the tab is closed on supported devices.
 - Use **Walk-in** to issue a receipt at the desk. Print it or copy its code. In another browser on this computer, open **My tokens** and choose **Use tracking code**.
 - **Skip** removes a waiting or called patient from the line. **Skipped** lets you put them back at the end. **Pause** stops new bookings and new calls. **Queue display** opens a separate board showing only token numbers and doctor details.
@@ -163,7 +182,7 @@ The desktop edition uses built-in SQLite and server-sent change events with peri
 
 - Local access is restricted to this computer. The app serves only the allowlisted web assets. Do not expose the local HTTP server to the internet.
 - The local database is in `data/clinic.sqlite`. Keep the whole data folder private and out of Git and ZIP files. A fresh extraction into a new folder creates a separate demo. There is no email or SMS password reset.
-- Passwords are salted and hashed. The demo allows up to 300 accounts in total. Team sessions last up to six hours and administrator sessions up to 30 minutes. Public queue responses exclude patient names, private codes and phone numbers. Mobile numbers are optional contact fields for staff. There are no outgoing texts, calls or paid integrations.
+- Passwords are salted and hashed. The demo allows up to 300 accounts in total. Team sessions last up to six hours and administrator sessions up to 30 minutes. Public queue responses exclude patient names, private codes and phone numbers. Mobile numbers are optional contact fields for staff. Automatic WhatsApp messaging requires explicit server configuration and patient opt-in.
 - This project is for demonstration with synthetic data. A real clinic would need further access controls, monitoring, retention policies, security and privacy review, and institution-specific testing.
 - The demo supports up to 500 daily visits per doctor. Changed queue state is saved atomically per doctor. Staff must review any conflict before retrying. The website does not automatically simulate patient movement.
 - Third-party notices for the bundled packages are in licenses/ and public/. The fonts are Inter and Lora. Lucide supplies the icons.

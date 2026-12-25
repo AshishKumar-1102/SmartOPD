@@ -1,4 +1,4 @@
-import { handleClinic } from "./lib/clinic.ts";
+import { handleClinic, whatsappConfig } from "./lib/clinic.ts";
 import { openStore } from "./backend/d1.mjs";
 
 function error(status, message) {
@@ -47,6 +47,7 @@ export default {
         VAPID_PRIVATE: env.VAPID_PRIVATE,
         RESEND_API_KEY: env.RESEND_API_KEY,
         RESEND_FROM: env.RESEND_FROM,
+        whatsapp: whatsappConfig(env),
       };
       return await handleClinic(request, store);
     } catch {

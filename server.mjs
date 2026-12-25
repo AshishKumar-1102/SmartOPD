@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { generateKeyPairSync } from "node:crypto";
 import { writeFileSync, existsSync } from "node:fs";
 import { readFile, writeFile, rm } from "node:fs/promises";
-import { handleClinic, tick } from "./backend/clinic.mjs";
+import { handleClinic, tick, whatsappConfig } from "./backend/clinic.mjs";
 import { openStore } from "./backend/sqlite.mjs";
 
 const port = Number(process.env.PORT || 5000);
@@ -46,6 +46,7 @@ store.config = {
   origin: "http://127.0.0.1:" + port,
   RESEND_API_KEY: process.env.RESEND_API_KEY,
   RESEND_FROM: process.env.RESEND_FROM,
+  whatsapp: whatsappConfig(process.env),
 };
 const reports = new URL("reports/", folder);
 mkdirSync(reports, { recursive: true, mode: 0o700 });

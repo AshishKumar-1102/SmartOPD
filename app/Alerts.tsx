@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from "react";
-import { Bell, BellRing, Download } from "lucide-react";
+import { Bell, BellRing, Download, Volume2, VolumeX } from "lucide-react";
 import type { Tr } from "./controls";
 import type { Snapshot, Ticket } from "../lib/clinic";
 export function subscribed() {
@@ -68,12 +68,20 @@ async function attach(
     if (!res.ok) throw Error();
   }
 }
-export async function notify(tag: string, title: string, body: string) {
+export async function notify(
+  tag: string,
+  title: string,
+  body: string,
+  twoAhead: boolean,
+) {
   if (!subscribed()) return;
   try {
     const sw = await registration();
     if (sw?.pushManager && (await sw.pushManager.getSubscription())) return;
-    const options = { body, tag, icon: "/opd-192.png" };
+    const options = {
+      body, tag, icon: "/opd-192.png",
+      ...(twoAhead ? { renotify: true, vibrate: [300, 140, 300, 140, 500] } : {}),
+    };
     if (sw) {
       await sw.showNotification(title, options);
       return;
@@ -85,6 +93,33 @@ export async function notify(tag: string, title: string, body: string) {
       note.close();
     };
   } catch {}
+}
+export function QueueSound({
+  enabled,
+  toggle,
+  t,
+}: { enabled: boolean; toggle: () => void; t: Tr }) {
+  return (
+    <button
+      type="button"
+      className="queue-sound"
+      role="switch"
+      aria-checked={enabled}
+      onClick={toggle}
+    >
+      {enabled ? <Volume2 /> : <VolumeX />}
+      <span>
+        <b>{t("Queue sound", "कतार की ध्वनि")}</b>
+        <small>
+          {t(
+            "Hear a high tone with 2 patients ahead. Keep this page open.",
+            "2 मरीज़ आगे होने पर तेज़ बीप सुनें। यह पेज खुला रखें।",
+          )}
+        </small>
+      </span>
+      <span className="sound-switch" aria-hidden="true" />
+    </button>
+  );
 }
 type Prompt = Event & {
   prompt: () => Promise<void>;

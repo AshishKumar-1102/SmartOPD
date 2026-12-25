@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID, generateKeyPairSync, sign } from "node:crypto";
 import { turn } from "../lib/turn.ts";
-import { handleClinic, today, googleProof } from "../backend/clinic.mjs";
+import { handleClinic, today, googleProof, whatsappConfig } from "../backend/clinic.mjs";
 
 // Deterministic entropy for the six test digits only. The application has no bypass.
 const randomValues = globalThis.crypto.getRandomValues.bind(globalThis.crypto);
@@ -401,7 +401,18 @@ test("Only administrators assign staff and doctors. Roster access and queue chan
   await doc("next", ref(skipped.doctors[0]), 401);
 });
 
-test("A real queue transition triggers next, then called, then clears. Paused and skipped visits never trigger next", async () => {
+test("Two ahead counts actual waiting order and an active consultation", () => {
+  const v = { number: 27, status: "waiting" };
+  const queue = { paused: false, served: 45, waiting: [100, 27, 10] };
+  assert.equal(turn(queue, v), "two");
+  assert.equal(turn({ ...queue, paused: true }, v), null);
+  assert.equal(turn({ ...queue, served: null }, v), null);
+  assert.equal(turn({ ...queue, served: null, waiting: [100, 10, 27] }, v), "two");
+  for (const status of ["missed", "skipped", "scheduled", "cancelled"])
+    assert.equal(turn(queue, { ...v, status }), null);
+});
+
+test("A real queue transition triggers three, two, next, then called and clears", async () => {
   const { setup, api, command } = harness();
   let q = await setup();
   const input = booking(q);
@@ -414,7 +425,7 @@ test("A real queue transition triggers next, then called, then clears. Paused an
   assert.equal(await status(), null);
   for (let i = 0; i < 4; i++) {
     await command(q, "next");
-    assert.equal(await status(), i === 3 ? "next" : i === 1 ? "three" : null);
+    assert.equal(await status(), [null, "three", "two", "next"][i]);
   }
   await command(q, "pause");
   assert.equal(await status(), null);
@@ -751,7 +762,7 @@ test("Patient upload, physician access, summary history and service routing keep
   assert.equal((await patient()).tickets.length, 0);
 });
 
-test("Web Push creates encrypted deliveries for booking, three ahead, next and called without sending to untrusted hosts", async (t) => {
+test("Web Push sends one high-urgency alert at two ahead and preserves ordinary milestones", async (t) => {
   const { store, api, setup, command } = harness();
   const pair = () =>
     generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey.export({
@@ -800,8 +811,15 @@ test("Web Push creates encrypted deliveries for booking, three ahead, next and c
     false,
     400,
   );
-  for (let i = 0; i < 5; i++) q = (await command(q, "next")).doctors[0];
-  assert.equal(calls.length, 4);
+  for (let i = 0; i < 3; i++) q = (await command(q, "next")).doctors[0];
+  assert.equal(calls.length, 3);
+  const high = new Headers(calls[2].options.headers);
+  assert.equal(high.get("urgency"), "high");
+  assert.equal(high.get("ttl"), "60");
+  for (const action of ["pause", "pause", "next", "next"])
+    q = (await command(q, action)).doctors[0];
+  assert.equal(calls.length, 5);
+  assert.equal(calls.filter(c => c.options.headers.urgency === "high").length, 1);
   for (const c of calls) {
     assert.equal(c.url, endpoint);
     assert.ok(c.options.body.byteLength > 50);
@@ -811,6 +829,83 @@ test("Web Push creates encrypted deliveries for booking, three ahead, next and c
     );
   }
   assert.ok(!JSON.stringify(await refresh()).includes(endpoint));
+});
+
+const testWhatsApp = {
+  TWILIO_ACCOUNT_SID: "AC" + "0".repeat(32),
+  TWILIO_AUTH_TOKEN: "demo-secret",
+  TWILIO_WHATSAPP_FROM: "+14155550123",
+  TWILIO_WHATSAPP_CONTENT_SID: "HX" + "1".repeat(32),
+  TWILIO_WHATSAPP_DAILY_LIMIT: "1",
+};
+
+test("WhatsApp stays off without a sender, explicit budget and patient consent", async (t) => {
+  const { store, setup, api, command } = harness();
+  const calls = t.mock.method(globalThis, "fetch", async () => new Response());
+  const q = await setup();
+  assert.equal(whatsappConfig({}), undefined);
+  for (const field of Object.keys(testWhatsApp))
+    assert.equal(whatsappConfig({ ...testWhatsApp, [field]: "" }), undefined);
+  const settings = { origin: "https://example.test" };
+  store.config = settings;
+  assert.equal((await api()).whatsappReady, false);
+  const input = booking(q);
+  await api("book", { ...input, whatsapp: true });
+  store.config.whatsapp = whatsappConfig(testWhatsApp);
+  assert.equal((await api()).whatsappReady, true);
+  await api("book", booking(q, "No consent"));
+  const changed = booking(q, "Changed details");
+  await api("book", { ...changed, whatsapp: true });
+  let doc = (await api()).doctors[0];
+  doc = (await command(doc, "edit-token", { ...changed, phone: "9123456789" })).doctors[0];
+  for (let i = 0; i < 5; i++) doc = (await command(doc, "next")).doctors[0];
+  assert.equal(calls.mock.callCount(), 0);
+});
+
+test("Only the opted-in booking number gets a WhatsApp request at two ahead, once even on failure", async (t) => {
+  const { store, setup, api, command } = harness();
+  store.config = { origin: "https://example.test", whatsapp: whatsappConfig(testWhatsApp) };
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    calls.push({ url, options });
+    return Response.json({ code: 63003 }, { status: 400 });
+  });
+  t.mock.method(console, "warn", () => {});
+  let q = await setup();
+  const input = { ...booking(q), phone: "+91 98765 43210", whatsapp: true };
+  const booked = await api("book", input);
+  assert.doesNotMatch(JSON.stringify(booked), /whatsappOptInAt|demo-secret|9876543210/);
+  q = booked.doctors[0];
+  for (let i = 0; i < 2; i++) q = (await command(q, "next")).doctors[0];
+  assert.equal(calls.length, 0);
+  q = (await command(q, "next")).doctors[0];
+  assert.equal(calls.length, 1);
+  const { url, options } = calls[0];
+  assert.equal(url, "https://api.twilio.com/2010-04-01/Accounts/" + testWhatsApp.TWILIO_ACCOUNT_SID + "/Messages.json");
+  assert.equal(options.body.get("To"), "whatsapp:+919876543210");
+  assert.equal(options.body.get("From"), "whatsapp:" + testWhatsApp.TWILIO_WHATSAPP_FROM);
+  assert.equal(options.body.get("ContentSid"), testWhatsApp.TWILIO_WHATSAPP_CONTENT_SID);
+  assert.deepEqual(JSON.parse(options.body.get("ContentVariables")), { 1: "029" });
+  for (const value of [input.name, input.key, input.gender, "demo-secret"])
+    assert.ok(!decodeURIComponent(options.body.toString()).includes(value));
+  for (const action of ["pause", "pause", "next", "next"])
+    q = (await command(q, action)).doctors[0];
+  assert.equal(q.served, 29);
+  assert.equal(calls.length, 1);
+});
+
+test("A new token already two away gets the alert immediately and respects the daily cap", async (t) => {
+  const { store, setup, api } = harness();
+  store.config = { origin: "https://example.test", whatsapp: whatsappConfig(testWhatsApp) };
+  const calls = t.mock.method(globalThis, "fetch", async () => new Response());
+  await setup();
+  // Both doctors initially have one consultation in progress and one waiting.
+  for (const q of (await api()).doctors.slice(2, 4)) {
+    const input = { ...booking(q), whatsapp: true };
+    await api("book", input);
+    await api("book", input);
+    assert.equal(calls.mock.callCount(), 1);
+  }
 });
 
 test("Opt-in email sends the three milestones with no clinical details, and leaves no email in public responses", async (t) => {

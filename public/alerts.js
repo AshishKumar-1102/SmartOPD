@@ -45,6 +45,7 @@ self.addEventListener("push", (event) => {
       badge: "/opd-192.png",
       tag: m.tag || "smartopd",
       renotify: true,
+      ...(m.twoAhead ? { vibrate: [300, 140, 300, 140, 500] } : {}),
     }),
   );
 });

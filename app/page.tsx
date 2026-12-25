@@ -18,6 +18,7 @@ import {
 import { Auth, DoctorDesk, Portals, Account, titles } from "./Access";
 import {
   Alerts,
+  QueueSound,
   notify,
   subscribed,
   Install,
@@ -112,20 +113,24 @@ async function request({ setupKey, ...data }: Input): Promise<Snapshot> {
   if (!response.ok) throw new Error(json.error || "Please retry.");
   return json;
 }
-function play(context: AudioContext) {
-  if (context.state === "suspended") void context.resume();
-  [587, 784].forEach((hz, i) => {
+function play(context: AudioContext, twoAhead = false) {
+  if (context.state === "closed") return;
+  if (context.state === "suspended") void context.resume().catch(() => {});
+  const tones = twoAhead ? [1320, 1320, 1320] : [587, 784];
+  tones.forEach((hz, i) => {
     const oscillator = context.createOscillator(),
       volume = context.createGain();
     oscillator.connect(volume);
     volume.connect(context.destination);
     oscillator.frequency.value = hz;
-    const start = context.currentTime + i * 0.16;
+    const start = context.currentTime + i * (twoAhead ? 0.38 : 0.16);
+    const end = start + (twoAhead ? 0.26 : 0.55);
     volume.gain.setValueAtTime(0.001, start);
     volume.gain.exponentialRampToValueAtTime(0.16, start + 0.03);
-    volume.gain.exponentialRampToValueAtTime(0.001, start + 0.55);
+    if (twoAhead) volume.gain.setValueAtTime(0.16, start + 0.16);
+    volume.gain.exponentialRampToValueAtTime(0.001, end);
     oscillator.start(start);
-    oscillator.stop(start + 0.56);
+    oscillator.stop(end + 0.01);
   });
 }
 function goToSection(section: Page) {
@@ -160,6 +165,7 @@ export default function App() {
     [cancelKey, setCancelKey] = useState("");
   const channel = useRef<BroadcastChannel | null>(null),
     audio = useRef<AudioContext | null>(null),
+    warned = useRef(new Set<string>()),
     previous = useRef(new Map<string, string>());
   const timer = useRef<number>(0);
   const t: Tr = (en, hindi) =>
@@ -199,6 +205,7 @@ export default function App() {
   const accept = useCallback(
     (next: Snapshot) => {
       let message = "";
+      let twoAhead = false;
       if (next.portal === "patient" && next.me && page.current !== "display") {
         const owned = new Set(
           next.tickets
@@ -213,18 +220,22 @@ export default function App() {
         const queue = next.doctors.find((q) => q.code === v.code)!;
         const label = stateLabel(queue, v, (s) => s);
         const moment = turn(queue, v);
+        const alreadyWarned = moment === "two" && warned.current.has(v.key);
         if (
           moment &&
+          !alreadyWarned &&
           previous.current.get(v.key) !== label &&
           roleOf(page.current) === "patient" &&
           page.current !== "display"
         ) {
+          if (moment === "two") {
+            twoAhead = true;
+            warned.current.add(v.key);
+          }
           const hindi = load("lang") === "hi";
           const headline =
-            moment === "three"
-              ? hindi
-                ? "3 मरीज़ आगे हैं"
-                : "3 patients ahead"
+            moment === "three" || moment === "two"
+              ? stateLabel(queue, v, (en, hi) => hindi ? hi : en)
               : moment === "called"
                 ? hindi
                   ? "अब आपकी बारी है"
@@ -244,16 +255,23 @@ export default function App() {
               : hindi
                 ? " के पास तैयार रहें।"
                 : " — please be ready.");
-          void notify("opd-" + v.code + "-" + v.number, headline, body);
+          void notify(
+            "opd-" + v.code + "-" + v.number,
+            headline,
+            body,
+            moment === "two",
+          );
         }
         nextLabels.set(v.key, label);
         if (
+          !alreadyWarned &&
           previous.current.has(v.key) &&
           previous.current.get(v.key) !== label &&
           [
             "Your turn now",
             "You’re next",
             "3 patients ahead",
+            "2 patients ahead",
             "Recall 1 of 2",
             "Recall 2 of 2",
             "Get ready",
@@ -268,9 +286,13 @@ export default function App() {
         }
       }
       previous.current = nextLabels;
-      if (message && page.current !== "display") {
-        toast(message);
-        if (audio.current) play(audio.current);
+      if ((message || twoAhead) && page.current !== "display") {
+        if (message) toast(message);
+        if (audio.current) {
+          play(audio.current, twoAhead);
+          if (twoAhead && !subscribed())
+            navigator.vibrate?.([300, 140, 300, 140, 500]);
+        }
       }
       setData(next);
       setFailure(null);
@@ -563,7 +585,7 @@ export default function App() {
         return;
       }
       audio.current = new AudioContext();
-      play(audio.current);
+      play(audio.current, true);
       setSound(true);
       toast(
         t(
@@ -580,6 +602,9 @@ export default function App() {
       );
     }
   }
+  const soundControl = (
+    <QueueSound enabled={sound} toggle={toggleSound} t={t} />
+  );
   const close = () => {
     setModal("");
     setNotice("");
@@ -832,8 +857,7 @@ export default function App() {
                     </button>
                   </aside>
                 );
-              const called = v.status === "called",
-                early = turn(doctor, v) === "three";
+              const called = v.status === "called";
               return (
                 <aside
                   className={
@@ -852,9 +876,7 @@ export default function App() {
                           : v.recalls
                             ? "Recall " + v.recalls + " of 2"
                             : t("It’s your turn", "अब आपकी बारी है")
-                        : early
-                          ? t("3 patients ahead", "3 मरीज़ आगे हैं")
-                          : t("You’re next in line", "अगली बारी आपकी है")}
+                        : stateLabel(doctor, v, t)}
                     </b>
                     <div>
                       {called
@@ -958,23 +980,11 @@ export default function App() {
                         setModal("cancel");
                       }}
                       other={() => setPicked("new")}
-                      sound={sound}
-                      toggleSound={toggleSound}
+                      soundControl={soundControl}
                     />
                   ) : (
                     <BookCard
-                      children={
-                        data.me?.linked && data.mailReady ? (
-                          <label className="email-opt row">
-                            <input
-                              type="checkbox"
-                              checked={mail}
-                              onChange={(e) => setMail(e.target.checked)}
-                            />
-                            Email me when booked, 3 away and called
-                          </label>
-                        ) : null
-                      }
+                      whatsappReady={data.whatsappReady}
                       q={q}
                       t={t}
                       busy={busy}
@@ -993,7 +1003,19 @@ export default function App() {
                               : t("Token booked", "टोकन बुक हो गया"),
                         )
                       }
-                    />
+                    >
+                      {soundControl}
+                      {data.me?.linked && data.mailReady && (
+                        <label className="email-opt row">
+                          <input
+                            type="checkbox"
+                            checked={mail}
+                            onChange={(e) => setMail(e.target.checked)}
+                          />
+                          Email me when booked, 3 away and called
+                        </label>
+                      )}
+                    </BookCard>
                   )}
                 </div>
               </main>
@@ -1001,6 +1023,7 @@ export default function App() {
             {screen === "tokens" && (
               <AllTokens
                 notes={data.history || []}
+                soundControl={active.length > 0 && soundControl}
                 alerts={
                   <Alerts t={t} toast={toast} data={data} visits={visits} />
                 }
