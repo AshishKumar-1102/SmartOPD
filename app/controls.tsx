@@ -12,6 +12,8 @@ import {
   Check,
   ChevronDown,
   Copy,
+  Eye,
+  EyeOff,
   LockKeyhole,
   Siren,
   Ticket,
@@ -20,6 +22,40 @@ import {
 } from "lucide-react";
 import type { Summary, Visit } from "../lib/clinic";
 import { Portrait } from "./Artwork";
+
+export function PasswordField({
+  label,
+  ...input
+}: React.InputHTMLAttributes<HTMLInputElement> & { label: string }) {
+  const id = React.useId();
+  const [visible, setVisible] = useState(false);
+  const action = (visible ? "Hide " : "Show ") + label.toLowerCase();
+  return (
+    <div className="password-field">
+      <label htmlFor={id}>
+        {label}
+        <input
+          {...input}
+          id={id}
+          type={visible ? "text" : "password"}
+          autoCapitalize="none"
+          autoCorrect="off"
+          spellCheck={false}
+        />
+      </label>
+      <button
+        type="button"
+        aria-label={action}
+        aria-controls={id}
+        title={action}
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={() => setVisible((value) => !value)}
+      >
+        {visible ? <EyeOff aria-hidden /> : <Eye aria-hidden />}
+      </button>
+    </div>
+  );
+}
 
 // A portal can give the shared Back button a more specific destination.
 export const BackStep = React.createContext<React.RefObject<

@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { generateKeyPairSync, randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, readFile } from "node:fs/promises";
+import { runInNewContext } from "node:vm";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { unstable_startWorker as startWorker } from "wrangler";
@@ -87,6 +88,34 @@ test("Workers serves the app, protects setup and routes API requests to D1", asy
   await success(await site.post(account));
 });
 
+test("Background push requests sound without an open page, including repeated token updates", async () => {
+  const events = {};
+  const shown = [];
+  const self = {
+    addEventListener(name, handler) { events[name] = handler; },
+    registration: {
+      async showNotification(title, options) { shown.push({ title, ...options }); },
+    },
+  };
+  runInNewContext(await readFile(new URL("../public/alerts.js", import.meta.url), "utf8"), { self });
+  for (const twoAhead of [true, false]) {
+    let pending;
+    events.push({
+      data: { json: () => ({ twoAhead, tag: "ticket", body: "Queue update" }) },
+      waitUntil(promise) { pending = promise; },
+    });
+    assert.ok(pending);
+    await pending;
+  }
+  assert.equal(shown.length, 2);
+  for (const note of shown) {
+    assert.equal(note.silent, false);
+    assert.equal(note.renotify, true);
+    assert.equal(note.tag, "ticket");
+  }
+  assert.deepEqual([...shown[0].vibrate], [300, 140, 300, 140, 500]);
+});
+
 test("Worker sends an encrypted two-ahead push with WhatsApp disabled", async (t) => {
   const pair = () => {
     const k = generateKeyPairSync("ec", { namedCurve: "prime256v1" })
@@ -139,8 +168,12 @@ test("D1 preserves simultaneous bookings and private reports across a Worker res
   t.after(() => rm(dir, { recursive: true, force: true }));
   let site = await start(dir);
   const read = { action: "read", portal: "patient" };
-  const { code, round } = (await success(await site.post(read))).doctors[0];
+  const { code, round, date } = (await success(await site.post(read))).doctors[0];
   const visit = { code, round, key: key() };
+  const scheduled = {
+    code, round, key: key(), slot: "12:00",
+    visitDate: new Date(Date.parse(date) + 2 * 86400000).toISOString().slice(0, 10),
+  };
   const book = {
     ...visit, action: "book", name: "Demo Visitor", phone: "9876543210",
     age: 32, gender: "Other",
@@ -148,7 +181,7 @@ test("D1 preserves simultaneous bookings and private reports across a Worker res
   const bytes = Buffer.alloc(4 * 1024 * 1024, 45);
   bytes.write("%PDF-1.7");
   bytes[bytes.length - 1] = 32;
-  let cookie;
+  let cookie, scheduledCookie;
   try {
     const [a, b] = await Promise.all([
       site.post(book),
@@ -163,6 +196,10 @@ test("D1 preserves simultaneous bookings and private reports across a Worker res
     assert.equal(again.tickets[0].number, one.tickets[0].number);
     const upload = { ...visit, action: "upload", name: "example.pdf" };
     await success(await site.post(upload, { cookie }, bytes));
+    const reserved = await site.post({ ...book, ...scheduled });
+    assert.equal((await success(reserved)).tickets[0].status, "scheduled");
+    scheduledCookie = reserved.headers.get("set-cookie").split(";")[0];
+    await success(await site.post({ ...upload, ...scheduled }, { cookie: scheduledCookie }, bytes.subarray(0, 100)));
   } finally {
     await site.stop();
   }
@@ -181,6 +218,15 @@ test("D1 preserves simultaneous bookings and private reports across a Worker res
     assert.ok(bytes.equals(Buffer.from(await response.arrayBuffer())));
     const cancelled = await success(await site.post({ ...visit, action: "cancel" }, { cookie }));
     assert.equal(cancelled.tickets[0].status, "cancelled");
+    assert.equal(cancelled.tickets[0].files, undefined);
+    assert.equal((await site.post(download, { cookie })).status, 404);
+    const auth = { cookie: scheduledCookie };
+    const savedReservation = await success(await site.post(read, auth));
+    const report = savedReservation.tickets[0].files[0];
+    const fetchReport = { ...scheduled, action: "download", file: report.id };
+    assert.equal((await site.post(fetchReport, { cookie })).status, 403);
+    const result = await site.post(fetchReport, auth);
+    assert.deepEqual(Buffer.from(await result.arrayBuffer()), bytes.subarray(0, 100));
   } finally {
     await site.stop();
   }

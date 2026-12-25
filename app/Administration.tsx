@@ -1,5 +1,5 @@
 import { ClinicScene } from "./Artwork";
-import { useBackStep } from "./controls";
+import { PasswordField, useBackStep } from "./controls";
 import React, { useState, useEffect, useRef } from "react";
 import {
   ShieldCheck,
@@ -167,34 +167,28 @@ export function AdminAuth({
                   name="email"
                 />
               </label>
-              <label>
-                Password
-                <input
-                  required
-                  minLength={8}
-                  maxLength={128}
-                  type="password"
-                  name="password"
-                  autoComplete={
-                    data.setup ? "new-password" : "current-password"
-                  }
-                  placeholder={
-                    data.setup
-                      ? "At least 8 characters"
-                      : "Administrator password"
-                  }
-                />
-              </label>
+              <PasswordField
+                label="Password"
+                required
+                minLength={8}
+                maxLength={128}
+                name="password"
+                autoComplete={
+                  data.setup ? "new-password" : "current-password"
+                }
+                placeholder={
+                  data.setup
+                    ? "At least 8 characters"
+                    : "Administrator password"
+                }
+              />
               {data.setup && (
-                <label>
-                  Confirm password
-                  <input
-                    type="password"
-                    required
-                    name="repeat"
-                    autoComplete="new-password"
-                  />
-                </label>
+                <PasswordField
+                  label="Confirm password"
+                  required
+                  name="repeat"
+                  autoComplete="new-password"
+                />
               )}
               <div className="challenge">
                 <div className="row spread">

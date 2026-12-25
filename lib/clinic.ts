@@ -134,7 +134,7 @@ export type Ticket = Pick<
 export type PendingVisit = Pick<
   Visit,
   "number" | "name" | "visitDate" | "slot"
-> & { phone?: string; key?: string };
+> & { phone?: string; key?: string; files?: Report[] };
 export type Summary = Doctor &
   Extra & {
     audit?: Log[];
@@ -1068,10 +1068,15 @@ async function commitQueue(store: Store, row: Row, before: Queue, q: Queue) {
     );
   if (!(await store.commit(row.id, row.revision, json))) return false;
   await deliver(store, q, row.revision + 1, events);
-  if (store.files && before.round !== q.round) {
-    const ids = before.visits.flatMap((v) =>
-      (v.files || []).map((file) => file.id),
-    );
+  if (store.files) {
+    // A reservation can move to today's line without changing its attachments.
+    // Only remove files that disappeared in the committed revision.
+    const fileIds = (queue: Queue) =>
+      [...queue.visits, ...(queue.reservations || [])].flatMap((v) =>
+        (v.files || []).map((file) => file.id),
+      );
+    const retained = new Set(fileIds(q));
+    const ids = fileIds(before).filter((id) => !retained.has(id));
     for (let start = 0; start < ids.length; start += 500)
       await store.files
         .clear(ids.slice(start, start + 500))
@@ -1391,6 +1396,7 @@ async function mutate(
       )
         throw new ClinicError("This token cannot be cancelled.", 409);
       ticket.status = "cancelled";
+      delete ticket.files;
       log(
         q,
         reserved
@@ -1796,7 +1802,7 @@ function snapshot(
                 name: v.name,
                 visitDate: v.visitDate,
                 slot: v.slot,
-                ...(operator ? { phone: v.phone, key: v.key } : {}),
+                ...(operator ? { phone: v.phone, key: v.key } : { files: v.files }),
               }))
               .sort(
                 (a, b) =>
@@ -1886,8 +1892,13 @@ async function report(
   const q: Queue = JSON.parse(row.value);
   const isDoctor = user?.role === "doctor" && user.code === q.code;
   const admin = user?.role === "admin" && user.admin === true;
-  const t = q.visits.find((v) =>
-    isDoctor ? v.number === data.number : v.key === data.key,
+  // Token numbers restart every day. Doctors identify visits by date and
+  // number, without receiving the patient's private tracking key.
+  const t = [...q.visits, ...(q.reservations || [])].find((v) =>
+    isDoctor
+      ? v.number === data.number &&
+        (v.visitDate ?? q.date) === (data.visitDate ?? q.date)
+      : v.key === data.key,
   );
   if (
     !user ||
@@ -1936,16 +1947,16 @@ async function report(
   await store.files.put(item.id, file);
   try {
     await change(store, id, (queue) => {
-      const visit = queue.visits.find(
+      const visit = [...queue.visits, ...(queue.reservations || [])].find(
         (v) => v.key === data.key && v.owner === user.id,
       );
       if (
         !visit ||
         queue.round !== data.round ||
-        !["waiting", "called"].includes(visit.status)
+        !["scheduled", "waiting", "called"].includes(visit.status)
       )
         throw new ClinicError(
-          "You can upload only while waiting or in consultation.",
+          "Upload reports before or during your consultation.",
           409,
         );
       if ((visit.files?.length || 0) >= 3)

@@ -16,7 +16,9 @@ import type {
   Summary,
   Roster,
   Report,
+  PendingVisit,
 } from "../lib/clinic";
+import { visitLabel } from "../lib/schedule";
 import { Demographics, Modal, number, type Run, type Tr } from "./controls";
 import { Documents, feePage, summaryPage } from "./Documents";
 
@@ -325,24 +327,85 @@ export function FeeEditor({ q, v, run, busy }: Desk & { v: Visit }) {
     </section>
   );
 }
+export function PrevisitReports({ q }: { q: Summary }) {
+  const visits = [
+    ...(q.roster || []).filter((v) => v.status === "waiting"),
+    ...(q.upcoming || []),
+  ].filter((v) => v.files?.length);
+  if (!visits.length) return null;
+  return (
+    <details className="card charts previsit">
+      <summary>
+        Review reports before arrival · {visits.length}{" "}
+        {visits.length === 1 ? "visit" : "visits"}
+      </summary>
+      {visits.map((v) => (
+        <section key={[q.code, q.round, v.visitDate, v.number].join("/")}>
+          <b className="wrap">{number(v.number)} · {v.name}</b>
+          <div className="small muted">
+            {"status" in v ? "Waiting now" : "Scheduled"} ·{" "}
+            {visitLabel(v.visitDate || q.date, v.slot)}
+          </div>
+          <Files v={v} q={q} />
+        </section>
+      ))}
+    </details>
+  );
+}
+
+function ReportPreview({ file, blob, t }: { file: Report; blob: Blob; t: Tr }) {
+  const [url, setUrl] = useState("");
+  React.useEffect(() => {
+    const src = URL.createObjectURL(blob);
+    setUrl(src);
+    return () => URL.revokeObjectURL(src);
+  }, [blob]);
+  if (!url) return null;
+  const pdf = file.mime === "application/pdf";
+  return (
+    <div className="report-preview">
+      {!pdf && <img src={url} alt={file.name} />}
+      <div className="row actions">
+        <a href={url} target="_blank" rel="noopener noreferrer">
+          {pdf ? t("Open PDF", "PDF खोलें") : t("Full size", "पूरा आकार")}
+        </a>
+        <a
+          href={url}
+          download={"report-" + file.id.slice(0, 8) + "." + file.mime.split("/")[1]}
+        >
+          <ArrowDownToLine /> {t("Download", "डाउनलोड करें")}
+        </a>
+      </div>
+    </div>
+  );
+}
+
 export function Files({
   q,
   v,
   adminKey,
+  t = (en) => en,
 }: {
   q: Summary;
-  v: Ticket | Roster;
+  v: Ticket | Roster | PendingVisit;
   adminKey?: string;
+  t?: Tr;
 }) {
   const [error, setError] = useState("");
-  async function download(file: Report) {
+  const [loading, setLoading] = useState("");
+  const [preview, setPreview] = useState<{ id: string; blob: Blob }>();
+  async function view(file: Report) {
+    setError("");
+    setPreview(undefined);
+    if (preview?.id === file.id) return;
+    setLoading(file.id);
     try {
       const info =
         adminKey && "key" in v
           ? { portal: "admin", adminKey, key: v.key }
           : "key" in v
             ? { portal: "patient", key: v.key }
-            : { portal: "doctor", number: v.number };
+            : { portal: "doctor", number: v.number, visitDate: v.visitDate };
       const r = await fetch("/api/clinic", {
         method: "POST",
         headers: { "content-type": "application/json", "x-opd": "1" },
@@ -355,28 +418,38 @@ export function Files({
         }),
       });
       if (!r.ok) throw Error();
-      const url = URL.createObjectURL(await r.blob()),
-        a = document.createElement("a");
-      a.href = url;
-      a.download =
-        "report-" + file.id.slice(0, 8) + "." + file.mime.split("/")[1];
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 30000);
+      const blob = await r.blob();
+      if (blob.type !== file.mime || blob.size !== file.size) throw Error();
+      setPreview({ id: file.id, blob });
     } catch {
-      setError("Report unavailable. Refresh your session.");
+      setError(t("Report unavailable. Refresh your session.", "रिपोर्ट उपलब्ध नहीं है। पेज रीफ़्रेश करें।"));
+    } finally {
+      setLoading("");
     }
   }
   return (
     <div>
       {v.files?.map((f) => (
-        <button
-          className="text wrap file"
-          key={f.id}
-          onClick={() => download(f)}
-        >
-          <ArrowDownToLine />
-          {f.name} · {Math.ceil(f.size / 1024)} KB
-        </button>
+        <div key={f.id}>
+          <button
+            type="button"
+            className="text wrap file"
+            disabled={!!loading}
+            aria-expanded={preview?.id === f.id}
+            onClick={() => view(f)}
+          >
+            <FileText />
+            {loading === f.id
+              ? t("Loading…", "लोड हो रहा है…")
+              : preview?.id === f.id
+                ? t("Close", "बंद करें")
+                : t("View", "देखें")}{" "}
+            {f.name} · {Math.ceil(f.size / 1024)} KB
+          </button>
+          {preview?.id === f.id && (
+            <ReportPreview file={f} blob={preview.blob} t={t} />
+          )}
+        </div>
       ))}
       {error && <small role="alert">{error}</small>}
     </div>
@@ -394,7 +467,7 @@ export function PatientCare({
     [pending, setPending] = useState(false);
   const canHold = q.waiting.length - q.waiting.indexOf(v.number) > 2;
   async function upload(file: File) {
-    if (file.size > 4194304) return setMsg("Choose a file under 4 MB.");
+    if (file.size > 4194304) return setMsg(t("Choose a file of 4 MB or less.", "4 MB या उससे छोटी फ़ाइल चुनें।"));
     setPending(true);
     setMsg("");
     try {
@@ -419,7 +492,7 @@ export function PatientCare({
         const json = (await response.json()) as { error?: string };
         throw Error(json.error || "Upload failed.");
       }
-      setMsg("Report shared with your doctor.");
+      setMsg(t("Report shared with your doctor.", "रिपोर्ट आपके डॉक्टर को भेज दी गई है।"));
       refresh();
     } catch (e) {
       setMsg(e instanceof Error ? e.message : "Could not upload report.");
@@ -463,25 +536,28 @@ export function PatientCare({
             </small>
           </div>
         ))}
-      {(v.status === "waiting" || v.status === "called") &&
+      {["scheduled", "waiting", "called"].includes(v.status) &&
         (v.owned ? (
-          <details>
-            <summary>
-              Reports for your doctor ({v.files?.length || 0}/3)
-            </summary>
-            <p className="small muted">
-              PDF, PNG or JPEG · up to 4 MB per file. Your doctor and the
-              administrator can view these reports. Use sample files only.
+          <section className="report-panel" id="medical-reports" tabIndex={-1}>
+            <h3>
+              {t("Medical reports", "मेडिकल रिपोर्ट")} · {v.files?.length || 0}/3
+            </h3>
+            <p className="small">
+              <b>{q.doctor}</b>
+              {t(" can review these files before your visit.", " आपकी विज़िट से पहले रिपोर्ट देख सकते हैं।")}
             </p>
-            <Files q={q} v={v} />
+            <p className="small muted">
+              {t("PDF, PNG or JPEG · 4 MB each. The administrator can also view reports. Use sample files only.", "PDF, PNG या JPEG · हर फ़ाइल 4 MB तक। एडमिन भी रिपोर्ट देख सकते हैं। केवल नमूना फ़ाइलें भेजें।")}
+            </p>
+            <Files q={q} v={v} t={t} />
             {(v.files?.length || 0) < 3 && (
               <label className="file-label">
                 <FileUp />
-                {pending ? "Uploading…" : "Upload report"}
+                {pending ? t("Uploading…", "भेज रहे हैं…") : t("Upload report", "रिपोर्ट भेजें")}
                 <input
-                  aria-label="Upload report"
+                  aria-label={t("Upload report", "रिपोर्ट भेजें")}
                   type="file"
-                  accept=".png,.jpg,.jpeg,.pdf"
+                  accept="image/png,image/jpeg,application/pdf,.png,.jpg,.jpeg,.pdf"
                   disabled={pending}
                   onChange={(e) => {
                     const file = e.target.files?.[0];
@@ -496,7 +572,7 @@ export function PatientCare({
                 {msg}
               </p>
             )}
-          </details>
+          </section>
         ) : (
           <p className="small muted">
             To see your reports and history, open the browser used for

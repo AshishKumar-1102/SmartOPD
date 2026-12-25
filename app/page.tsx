@@ -19,6 +19,7 @@ import { Auth, DoctorDesk, Portals, Account, titles } from "./Access";
 import {
   Alerts,
   QueueSound,
+  useQueueAlerts,
   notify,
   subscribed,
   Install,
@@ -198,6 +199,12 @@ export default function App() {
     window.clearTimeout(timer.current);
     timer.current = window.setTimeout(() => setNotice(""), 4300);
   }, []);
+  const alerts = useQueueAlerts(
+    role === "patient" && data?.portal === "patient" ? data : undefined,
+    active,
+    toast,
+    t,
+  );
   const remember = useCallback((list: string[]) => {
     keys.current = Array.from(new Set(list)).slice(0, 50);
     return save("keys", JSON.stringify(keys.current));
@@ -530,6 +537,7 @@ export default function App() {
         if (role === "patient") {
           remember([]);
           save("notify", "no");
+          alerts.refresh();
           previous.current.clear();
           try {
             const sw = await navigator.serviceWorker?.getRegistration();
@@ -571,12 +579,23 @@ export default function App() {
       if (refresh) void sync();
     }
   };
-  const open = (v: Visit) => {
+  const reportTarget = useRef("");
+  useEffect(() => {
+    if (screen !== "queue" || mine?.key !== reportTarget.current) return;
+    reportTarget.current = "";
+    const panel = document.getElementById("medical-reports");
+    panel?.scrollIntoView({ block: "center" });
+    panel?.focus({ preventScroll: true });
+  }, [screen, mine?.key]);
+  const open = (v: Visit, reports = false) => {
+    reportTarget.current = reports ? v.key : "";
     selectDoctor(v.code);
     setPicked(v.key);
     navigate("queue");
   };
   function toggleSound() {
+    // Only a user gesture may request push permission and unlock Web Audio.
+    if (!audio.current && alerts.status !== "linked") void alerts.enable();
     try {
       if (audio.current) {
         void audio.current.close();
@@ -587,12 +606,6 @@ export default function App() {
       audio.current = new AudioContext();
       play(audio.current, true);
       setSound(true);
-      toast(
-        t(
-          "Sound is on while this page stays open.",
-          "पेज खुला रहने तक ध्वनि चालू है।",
-        ),
-      );
     } catch {
       toast(
         t(
@@ -603,7 +616,7 @@ export default function App() {
     }
   }
   const soundControl = (
-    <QueueSound enabled={sound} toggle={toggleSound} t={t} />
+    <QueueSound enabled={sound} toggle={toggleSound} status={alerts.status} t={t} />
   );
   const close = () => {
     setModal("");
@@ -953,7 +966,7 @@ export default function App() {
                   </button>
                 </div>
                 <Banner q={q} t={t} track={!!mine} jump={focusBooking}>
-                  <Alerts t={t} toast={toast} data={data} visits={visits} />
+                  <Alerts t={t} alerts={alerts} />
                 </Banner>
                 <Delay q={q} />
                 <div className="pair" key={q.code}>
@@ -1024,9 +1037,7 @@ export default function App() {
               <AllTokens
                 notes={data.history || []}
                 soundControl={active.length > 0 && soundControl}
-                alerts={
-                  <Alerts t={t} toast={toast} data={data} visits={visits} />
-                }
+                alerts={<Alerts t={t} alerts={alerts} />}
                 visits={visits}
                 doctors={data.doctors}
                 t={t}

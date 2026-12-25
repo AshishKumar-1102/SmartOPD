@@ -649,8 +649,7 @@ test("No show requires two recalls and a third timeout. Requeue and confirmed ar
   );
 });
 
-test("Patient upload, physician access, summary history and service routing keep one token without disclosing files or notes via receipt", async () => {
-  const { store, setup, api, command } = harness();
+function reportStore(store) {
   const files = new Map();
   store.files = {
     async clear(ids) {
@@ -666,6 +665,12 @@ test("Patient upload, physician access, summary history and service routing keep
       files.delete(k);
     },
   };
+  return files;
+}
+
+test("Patient upload, physician access, summary history and service routing keep one token without disclosing files or notes via receipt", async () => {
+  const { store, setup, api, command } = harness();
+  const files = reportStore(store);
   let q = await setup();
   q = (await command(q, "reset")).doctors[0];
   const patient = actor(store, "patient"),
@@ -762,7 +767,7 @@ test("Patient upload, physician access, summary history and service routing keep
   assert.equal((await patient()).tickets.length, 0);
 });
 
-test("Web Push sends one high-urgency alert at two ahead and preserves ordinary milestones", async (t) => {
+test("Web Push requests prompt delivery at two ahead, next and called without repeating two ahead", async (t) => {
   const { store, api, setup, command } = harness();
   const pair = () =>
     generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey.export({
@@ -819,7 +824,8 @@ test("Web Push sends one high-urgency alert at two ahead and preserves ordinary 
   for (const action of ["pause", "pause", "next", "next"])
     q = (await command(q, action)).doctors[0];
   assert.equal(calls.length, 5);
-  assert.equal(calls.filter(c => c.options.headers.urgency === "high").length, 1);
+  assert.deepEqual(calls.map(c => new Headers(c.options.headers).get("urgency") === "high"),
+    [false, false, true, true, true]);
   for (const c of calls) {
     assert.equal(c.url, endpoint);
     assert.ok(c.options.body.byteLength > 50);
@@ -1306,6 +1312,76 @@ test("A scheduled visit survives reset and India midnight, then enters once at t
     .bookingHours;
   assert.equal(counts[0], 1);
   assert.equal(counts[23], 0);
+});
+
+test("Scheduled reports stay private, follow the correct day's token and expire on cancellation or rollover", async (t) => {
+  const clock = clinicClock(t);
+  const { store, setup, api, command } = harness();
+  const files = reportStore(store);
+  let q = (await command(await setup(), "reset")).doctors[0];
+  const patient = actor(store, "patient");
+  const stranger = actor(store, "patient");
+  const doctor = actor(store, "doctor");
+  const staff = actor(store, "staff");
+  const other = actor(store, "doctor");
+  const credentials = account();
+  const first = booking(q, "Today");
+  const later = { ...booking(q, "Later"), visitDate: "2027-02-20", slot: "10:00" };
+  const cancel = { ...booking(q, "Cancel"), visitDate: "2027-02-21", slot: "10:00" };
+  const bytes = Buffer.from("%PDF-1.7\n" + "sample".repeat(10));
+  for (const input of [first, later, cancel]) {
+    const result = await patient("book", input);
+    assert.equal(result.tickets.find((v) => v.key === input.key).number, 1);
+    await patient("upload", { ...input, name: input.name + ".pdf" }, 200, bytes);
+  }
+  assert.equal(files.size, 3);
+  for (const [who, kind, user, assignment] of [
+    [doctor, "doctor", credentials, { assigned: q.code }],
+    [staff, "staff", account(), { hospital: q.hospital }],
+    [other, "doctor", account(), { assigned: "DOC102" }],
+  ]) {
+    await api("add-member", { kind, ...user, ...assignment }, true);
+    await who("login", user);
+  }
+  q = (await doctor()).doctors[0];
+  const pending = q.upcoming[0];
+  assert.equal(pending.files[0].name, "Later.pdf");
+  assert.equal(pending.key, undefined);
+  assert.equal(pending.phone, undefined);
+  const file = pending.files[0].id;
+  const params = { ...ref(q), number: 1, file, visitDate: later.visitDate };
+  for (const snapshot of [await staff(), await other(), await stranger("read", { keys: [later.key] })]) {
+    assert.ok(!JSON.stringify(snapshot).includes(file));
+    assert.ok(!JSON.stringify(snapshot).includes("Later.pdf"));
+  }
+  for (const denied of [staff, other, stranger])
+    await denied("download", { ...params, key: later.key }, denied === stranger ? 401 : 403);
+  await doctor("download", { ...params, visitDate: q.date }, 404);
+  await doctor("download", { ...params, visitDate: cancel.visitDate }, 404);
+  await doctor("upload", { ...params, name: "x.pdf" }, 403, bytes);
+  const response = await doctor("download", params);
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()), bytes);
+  await patient("download", { ...later, file });
+  for (const name of ["second.pdf", "third.pdf"])
+    await patient("upload", { ...cancel, name }, 200, bytes);
+  await patient("upload", { ...cancel, name: "fourth.pdf" }, 409, bytes);
+  assert.equal(files.size, 5);
+  await patient("cancel", cancel);
+  assert.equal(files.size, 2);
+  await patient("upload", cancel, 409, bytes);
+  q = (await command((await api("read", {}, true)).doctors[0], "reset")).doctors[0];
+  assert.deepEqual([...files.keys()], [file]);
+  clock("2027-02-20T09:59");
+  q = (await doctor("login", credentials)).doctors[0];
+  assert.equal(q.upcoming[0].files[0].id, file);
+  await doctor("download", { ...params, ...ref(q) });
+  clock("2027-02-20T10:00");
+  q = (await doctor()).doctors[0];
+  assert.equal(q.roster[0].files[0].id, file);
+  await doctor("download", { ...ref(q), number: 1, file });
+  clock("2027-02-21T08:00");
+  await patient();
+  assert.equal(files.size, 0);
 });
 
 test("Date bounds, stale slots, duplicates and emergency rules are checked by the server", async (t) => {

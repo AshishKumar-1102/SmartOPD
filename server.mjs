@@ -116,7 +116,7 @@ const server = createServer(async (req, res) => {
       "frame-src 'self' https://accounts.google.com/gsi/",
       "connect-src 'self' https://accounts.google.com/gsi/",
       "style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/style",
-      "img-src 'self' data: https://*.googleusercontent.com",
+      "img-src 'self' data: blob: https://*.googleusercontent.com",
       "media-src 'self' data:",
       "worker-src 'self'",
       "base-uri 'none'",

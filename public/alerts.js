@@ -1,5 +1,5 @@
 // Never cache an authenticated response, a tracking link, or a medical record.
-const cacheName = "smartopd-offline-7";
+const cacheName = "smartopd-offline-8";
 self.addEventListener("install", (e) =>
   e.waitUntil(
     (async () => {
@@ -44,6 +44,8 @@ self.addEventListener("push", (event) => {
       icon: "/opd-192.png",
       badge: "/opd-192.png",
       tag: m.tag || "smartopd",
+      // The OS chooses the sound, including when the browser is suspended.
+      silent: false,
       renotify: true,
       ...(m.twoAhead ? { vibrate: [300, 140, 300, 140, 500] } : {}),
     }),

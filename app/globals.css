@@ -670,6 +670,32 @@ nav button svg,
   display: block;
   min-width: 0;
 }
+.password-field {
+  min-width: 0;
+  position: relative;
+}
+.form .password-field label > input {
+  padding-right: 50px;
+}
+.password-field input::-ms-reveal {
+  display: none;
+}
+.password-field button {
+  position: absolute;
+  right: 3px;
+  bottom: 2px;
+  width: 44px;
+  height: 44px;
+  display: grid;
+  place-items: center;
+  color: var(--brand);
+  background: transparent;
+  border: none;
+  border-radius: 7px;
+}
+.password-field button:hover {
+  background: var(--pale);
+}
 .required {
   color: #c1493e;
 }
@@ -2921,8 +2947,45 @@ details[open] > summary {
   margin-top: 12px;
   line-height: 1.4;
 }
-.patient-tools details {
-  padding: 13px 0;
+.report-panel {
+  margin: 14px 0;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  text-align: left;
+  background: #f7faf9;
+}
+.report-panel p {
+  margin: 6px 0;
+}
+.report-panel .file-label {
+  border-radius: 8px;
+  background: var(--brand);
+  color: white;
+  padding: 10px 14px;
+  margin-top: 6px;
+}
+.previsit {
+  margin-bottom: 16px;
+}
+.previsit section {
+  border-top: 1px solid var(--line);
+  padding: 12px 0;
+}
+.report-preview img {
+  display: block;
+  max-width: 100%;
+  max-height: 55vh;
+  object-fit: contain;
+}
+.report-preview a {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  min-height: 44px;
+  color: var(--brand);
+  text-decoration: underline;
+  font-weight: 550;
 }
 .patient-tools .text {
   padding-inline: 0;

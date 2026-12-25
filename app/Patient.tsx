@@ -364,6 +364,7 @@ export function MyTicket({
         )}
       {soundControl}
       <PatientCare
+        key={visit.key}
         v={visit}
         q={q}
         t={t}
@@ -401,7 +402,7 @@ export function AllTokens({
   soundControl: React.ReactNode;
   doctors: Summary[];
   t: Tr;
-  open: (v: Ticket) => void;
+  open: (v: Ticket, reports?: boolean) => void;
   restore: () => void;
   clear: () => void;
   home: () => void;
@@ -453,6 +454,13 @@ export function AllTokens({
                 )}
               </div>
               <b className="small">{stateLabel(q, v, t)}</b>
+              {v.owned && ["scheduled", "waiting", "called"].includes(v.status) && (
+                <div>
+                  <button className="text" onClick={() => open(v, true)}>
+                    {t("Medical reports", "मेडिकल रिपोर्ट")} · {v.files?.length || 0}/3
+                  </button>
+                </div>
+              )}
               {v.fee && <Documents doc={feePage(v.fee, q, v.name, v.number)} />}
             </div>
             {v.status === "completed" || v.status === "cancelled" ? (
@@ -506,9 +514,16 @@ export function Help({ q, t }: { q: Summary; t: Tr }) {
       ) +
         q.threshold +
         t(
-          " patients. Choose Enable alerts for browser notifications. Turn on Queue sound and keep this page open to hear a high tone with 2 patients ahead.",
-          " मरीज़ों में होंगे तो “तैयार रहें” दिखेगा। ब्राउज़र अलर्ट चालू करें। 2 मरीज़ आगे होने पर बीप सुनने के लिए कतार की ध्वनि चालू करें और यह पेज खुला रखें।",
+          " patients. Turn on Queue sound for a high tone at 2 ahead. Allow notifications and check for “Lock screen alerts on”. Your phone chooses the sound when locked. On iPhone, first add SmartOPD to your Home Screen and open it there.",
+          " मरीज़ों में होंगे तो “तैयार रहें” दिखेगा। 2 मरीज़ आगे होने पर बीप के लिए कतार की ध्वनि चालू करें। सूचनाओं की अनुमति दें और “लॉक स्क्रीन अलर्ट चालू” देखें। फ़ोन लॉक होने पर उसकी सूचना ध्वनि बजेगी। iPhone पर पहले ऐप को होम स्क्रीन में जोड़कर वहाँ से खोलें।",
         ),
+    ],
+    [
+      t("How do I send my reports?", "रिपोर्ट कैसे भेजें?"),
+      t(
+        "After booking, choose Medical reports on the token and tap Upload report. You can also find it in My tokens on the booking device. Your doctor can review the files before the visit. This demo accepts up to 3 sample PDFs or images, 4 MB each. Never use real medical records here.",
+        "बुकिंग के बाद टोकन पर मेडिकल रिपोर्ट में रिपोर्ट भेजें चुनें। बुकिंग वाले डिवाइस पर मेरे टोकन से भी रिपोर्ट भेज सकते हैं। डॉक्टर आने से पहले रिपोर्ट देख सकते हैं। केवल 3 नमूना PDF या तस्वीरें भेजें, हर फ़ाइल 4 MB तक। असली मेडिकल रिकॉर्ड न भेजें।",
+      ),
     ],
     [
       t(

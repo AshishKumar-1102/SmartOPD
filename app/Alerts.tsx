@@ -79,8 +79,8 @@ export async function notify(
     const sw = await registration();
     if (sw?.pushManager && (await sw.pushManager.getSubscription())) return;
     const options = {
-      body, tag, icon: "/opd-192.png",
-      ...(twoAhead ? { renotify: true, vibrate: [300, 140, 300, 140, 500] } : {}),
+      body, tag, icon: "/opd-192.png", silent: false, renotify: true,
+      ...(twoAhead ? { vibrate: [300, 140, 300, 140, 500] } : {}),
     };
     if (sw) {
       await sw.showNotification(title, options);
@@ -97,8 +97,9 @@ export async function notify(
 export function QueueSound({
   enabled,
   toggle,
+  status,
   t,
-}: { enabled: boolean; toggle: () => void; t: Tr }) {
+}: { enabled: boolean; toggle: () => void; status: AlertStatus; t: Tr }) {
   return (
     <button
       type="button"
@@ -111,10 +112,12 @@ export function QueueSound({
       <span>
         <b>{t("Queue sound", "कतार की ध्वनि")}</b>
         <small>
-          {t(
-            "Hear a high tone with 2 patients ahead. Keep this page open.",
-            "2 मरीज़ आगे होने पर तेज़ बीप सुनें। यह पेज खुला रखें।",
-          )}
+          {t("High tone with 2 patients ahead. ", "2 मरीज़ आगे होने पर तेज़ बीप। ")}
+          {status === "linked"
+            ? t("Lock screen alerts use your phone’s notification sound.", "लॉक स्क्रीन पर फ़ोन की सूचना ध्वनि बजेगी।")
+            : status === "local" || status === "failed"
+              ? t("Keep the page open. Lock screen alerts unavailable.", "पेज खुला रखें। लॉक स्क्रीन अलर्ट उपलब्ध नहीं हैं।")
+              : t("Allow notifications for sound when locked.", "लॉक स्क्रीन पर ध्वनि के लिए सूचनाओं की अनुमति दें।")}
         </small>
       </span>
       <span className="sound-switch" aria-hidden="true" />
@@ -172,123 +175,129 @@ export function Install() {
     </div>
   );
 }
-export function Alerts({
-  t,
-  toast,
-  data,
-  visits,
-}: {
-  t: Tr;
-  toast: (s: string) => void;
-  data: Snapshot;
-  visits: Ticket[];
-}) {
-  const [enabled, setEnabled] = useState(false),
-    [busy, setBusy] = useState(false);
-  const ids = visits
-    .map((v) => v.key)
-    .sort()
-    .join();
+type AlertStatus = "off" | "checking" | "linked" | "local" | "failed";
+export function useQueueAlerts(
+  data: Snapshot | undefined,
+  visits: Ticket[],
+  toast: (message: string) => void,
+  t: Tr,
+) {
+  const [status, setStatus] = useState<AlertStatus>("off");
+  const [busy, setBusy] = useState(false);
+  const [revision, refresh] = React.useReducer((n) => n + 1, 0);
+  const ids = visits.map((v) => v.key).sort().join();
+  const pushKey = data?.pushKey;
+  const active = !!data;
+
   useEffect(() => {
-    const update = () => setEnabled(subscribed());
-    update();
-    window.addEventListener("storage", update);
-    return () => window.removeEventListener("storage", update);
-  }, []);
-  useEffect(() => {
-    if (!enabled || !data.pushKey || !ids) return;
-    let alive = true;
-    void currentSubscription()
-      .then(async (sub) => {
-        if (sub && alive) await attach(data, visits, sub);
-      })
-      .catch(() => {
-        if (alive)
-          toast(
-            "Could not link this token to push alerts. Turn alerts off and on to retry.",
-          );
-      });
-    return () => {
-      alive = false;
+    // Register before the permission gesture, even on a direct booking link.
+    if (pushKey) void registration().catch(() => {});
+    const changed = (e: StorageEvent) => {
+      if (e.key === "smartOPD:notify") refresh();
     };
-  }, [ids, enabled, data.pushKey]);
-  async function toggle() {
+    window.addEventListener("storage", changed);
+    return () => window.removeEventListener("storage", changed);
+  }, [pushKey]);
+
+  useEffect(() => {
+    if (!data || !subscribed()) {
+      setStatus("off");
+      return;
+    }
+    let alive = true;
+    setStatus("checking");
+    void currentSubscription().then(async (sub) => {
+      if (!alive) return;
+      if (!sub || !pushKey) {
+        setStatus("local");
+        return;
+      }
+      await attach(data, visits, sub);
+      if (alive) setStatus("linked");
+    }).catch(() => {
+      if (alive) {
+        setStatus("failed");
+        toast(t("Could not link your tokens. Retry lock screen alerts.", "लॉक स्क्रीन अलर्ट फिर से चालू करें।"));
+      }
+    });
+    return () => { alive = false; };
+  }, [ids, pushKey, revision, active]);
+
+  async function enable() {
+    if (busy) return;
     setBusy(true);
     try {
-      if (enabled) {
-        const sw = await navigator.serviceWorker?.getRegistration();
-        const sub = await sw?.pushManager?.getSubscription();
-        if (sub && !(await sub.unsubscribe())) throw Error();
-        localStorage.removeItem("smartOPD:notify");
-        setEnabled(false);
-        toast(
-          t(
-            "Browser alerts off. In-page alerts are still on.",
-            "ब्राउज़र अलर्ट बंद हैं।",
-          ),
-        );
+      if (!("Notification" in window) || !isSecureContext) {
+        toast(t(
+          "Phone alerts unavailable here. On iPhone, use Share → Add to Home Screen and open the installed app.",
+          "फ़ोन अलर्ट उपलब्ध नहीं हैं। iPhone पर होम स्क्रीन में जोड़कर ऐप खोलें।",
+        ));
         return;
       }
-      if (!("Notification" in window) || !isSecureContext) throw Error();
-      if ((await Notification.requestPermission()) !== "granted") {
-        toast(
-          t(
-            "Permission not granted. You’ll still see alerts here.",
-            "अनुमति नहीं मिली। पेज पर अलर्ट फिर भी दिखेगा।",
-          ),
-        );
+      if (Notification.permission !== "granted" &&
+          (await Notification.requestPermission()) !== "granted") {
+        setStatus("off");
+        toast(t("Allow notifications and sound in your phone settings for lock screen alerts.", "फ़ोन सेटिंग में सूचनाएँ और ध्वनि चालू करें।"));
         return;
       }
-      let push = false;
-      try {
-        const sw = await registration();
-        if (sw?.pushManager && data.pushKey) {
-          const sub =
-            (await sw.pushManager.getSubscription()) ||
-            (await sw.pushManager.subscribe({
-              userVisibleOnly: true,
-              applicationServerKey: data.pushKey,
-            }));
-          push = !!sub;
-        }
-      } catch {}
       localStorage.setItem("smartOPD:notify", "yes");
-      setEnabled(true);
-      toast(
-        push
-          ? t(
-              "Push alerts enabled on this device.",
-              "इस डिवाइस पर पुश अलर्ट चालू हैं।",
-            )
-          : t(
-              "Background push unavailable. Keep this tab open for alerts.",
-              "अलर्ट के लिए यह पेज खुला रखें।",
-            ),
-      );
+      const sw = await registration();
+      if (!sw?.pushManager || !pushKey) throw Error();
+      if (!(await sw.pushManager.getSubscription())) {
+        const raw = atob(pushKey.replace(/-/g, "+").replace(/_/g, "/"));
+        await sw.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: Uint8Array.from(raw, (c) => c.charCodeAt(0)),
+        });
+      }
     } catch {
-      toast(
-        enabled
-          ? "Could not disable alerts. Check browser settings."
-          : t(
-              "This browser supports in-page alerts only.",
-              "इस ब्राउज़र में केवल पेज पर अलर्ट दिखेंगे।",
-            ),
-      );
+      toast(t(
+        "Lock screen alerts unavailable. Keep the page open and check notification settings.",
+        "लॉक स्क्रीन अलर्ट उपलब्ध नहीं हैं। पेज खुला रखें और सेटिंग देखें।",
+      ));
+    } finally {
+      setBusy(false);
+      refresh();
+    }
+  }
+  async function disable() {
+    setBusy(true);
+    try {
+      const sw = await navigator.serviceWorker?.getRegistration();
+      const sub = await sw?.pushManager?.getSubscription();
+      if (sub && !(await sub.unsubscribe())) throw Error();
+      localStorage.removeItem("smartOPD:notify");
+      setStatus("off");
+      toast(t("Phone notifications off.", "फ़ोन सूचनाएँ बंद हैं।"));
+    } catch {
+      toast(t("Check browser settings to disable alerts.", "अलर्ट बंद करने के लिए ब्राउज़र सेटिंग देखें।"));
     } finally {
       setBusy(false);
     }
   }
+  return { status, busy: busy || status === "checking", enable, disable, refresh };
+}
+
+export function Alerts({ t, alerts }: { t: Tr; alerts: ReturnType<typeof useQueueAlerts> }) {
+  const on = alerts.status === "linked" || alerts.status === "local";
   return (
     <button
-      disabled={busy}
+      type="button"
+      disabled={alerts.busy}
       className="outline alert-toggle"
-      aria-pressed={enabled}
-      onClick={toggle}
+      aria-pressed={on}
+      onClick={on ? alerts.disable : alerts.enable}
     >
-      {enabled ? <BellRing /> : <Bell />}
-      {enabled
-        ? t("Alerts on", "अलर्ट चालू")
-        : t("Enable alerts", "अलर्ट चालू करें")}
+      {on ? <BellRing /> : <Bell />}
+      {alerts.busy
+        ? t("Checking alerts…", "जाँच जारी है…")
+        : alerts.status === "linked"
+          ? t("Lock screen alerts on", "लॉक स्क्रीन अलर्ट चालू")
+          : alerts.status === "local"
+            ? t("Page alerts only", "सिर्फ़ पेज अलर्ट")
+            : alerts.status === "failed"
+              ? t("Retry alerts", "फिर से कोशिश करें")
+              : t("Enable alerts", "अलर्ट चालू करें")}
     </button>
   );
 }

@@ -579,10 +579,11 @@ async function deliver(store, after, rev, events) {
             twoAhead,
             tag: "opd-" + after.code + "-" + (v.visitDate || after.date) + "-" + v.number
           });
+          const urgent = twoAhead || kind === "next" || kind === "called" || kind === "desk" || kind.startsWith("recall");
           const payload = await buildPushPayload(
             {
               data,
-              options: twoAhead ? { ttl: 60, urgency: "high" } : { ttl: 180 }
+              options: urgent ? { ttl: 60, urgency: "high" } : { ttl: 180 }
             },
             sub,
             vapid
@@ -2065,10 +2066,12 @@ async function commitQueue(store, row, before, q) {
     );
   if (!await store.commit(row.id, row.revision, json)) return false;
   await deliver(store, q, row.revision + 1, events);
-  if (store.files && before.round !== q.round) {
-    const ids = before.visits.flatMap(
+  if (store.files) {
+    const fileIds = (queue) => [...queue.visits, ...queue.reservations || []].flatMap(
       (v) => (v.files || []).map((file) => file.id)
     );
+    const retained = new Set(fileIds(q));
+    const ids = fileIds(before).filter((id) => !retained.has(id));
     for (let start2 = 0; start2 < ids.length; start2 += 500)
       await store.files.clear(ids.slice(start2, start2 + 500)).catch(() => console.warn("Report cleanup needs attention."));
   }
@@ -2300,6 +2303,7 @@ async function mutate(store, data, user, role) {
       if (!ticket || !["waiting", "skipped", "scheduled"].includes(ticket.status))
         throw new ClinicError("This token cannot be cancelled.", 409);
       ticket.status = "cancelled";
+      delete ticket.files;
       log(
         q,
         reserved ? "Cancelled booking for " + ticket.visitDate + " at " + ticket.slot : "Cancelled",
@@ -2621,7 +2625,7 @@ function snapshot(rows, keys, session) {
         name: v.name,
         visitDate: v.visitDate,
         slot: v.slot,
-        ...operator ? { phone: v.phone, key: v.key } : {}
+        ...operator ? { phone: v.phone, key: v.key } : { files: v.files }
       })).sort(
         (a, b) => a.visitDate.localeCompare(b.visitDate) || a.slot.localeCompare(b.slot) || a.number - b.number
       ) : void 0,
@@ -2692,8 +2696,8 @@ async function report(store, user, data, file) {
   const q = JSON.parse(row.value);
   const isDoctor = user?.role === "doctor" && user.code === q.code;
   const admin = user?.role === "admin" && user.admin === true;
-  const t = q.visits.find(
-    (v) => isDoctor ? v.number === data.number : v.key === data.key
+  const t = [...q.visits, ...q.reservations || []].find(
+    (v) => isDoctor ? v.number === data.number && (v.visitDate ?? q.date) === (data.visitDate ?? q.date) : v.key === data.key
   );
   if (!user || q.date !== today() || q.round !== data.round || !t || !admin && !isDoctor && !(user.role === "patient" && user.id === t.owner))
     throw new ClinicError("Visit access required.", 403);
@@ -2729,12 +2733,12 @@ async function report(store, user, data, file) {
   await store.files.put(item.id, file);
   try {
     await change2(store, id, (queue) => {
-      const visit = queue.visits.find(
+      const visit = [...queue.visits, ...queue.reservations || []].find(
         (v) => v.key === data.key && v.owner === user.id
       );
-      if (!visit || queue.round !== data.round || !["waiting", "called"].includes(visit.status))
+      if (!visit || queue.round !== data.round || !["scheduled", "waiting", "called"].includes(visit.status))
         throw new ClinicError(
-          "You can upload only while waiting or in consultation.",
+          "Upload reports before or during your consultation.",
           409
         );
       if ((visit.files?.length || 0) >= 3)

@@ -1,5 +1,5 @@
 import { ClinicScene } from "./Artwork";
-import { Timing, Delay, Attendance, Chart, Markers } from "./Care";
+import { Timing, Delay, Attendance, Chart, Markers, PrevisitReports } from "./Care";
 import React, { useState, useRef, useEffect } from "react";
 import {
   Stethoscope,
@@ -20,6 +20,7 @@ import type { Role, Snapshot, Summary } from "../lib/clinic";
 import { slotLabel } from "../lib/schedule";
 import {
   useBackStep,
+  PasswordField,
   ScheduledVisits,
   Modal,
   number,
@@ -314,30 +315,24 @@ export function Auth({ data, run, busy, role }: AccessProps) {
               maxLength={200}
             />
           </label>
-          <label>
-            Password
-            <input
-              name="password"
-              type="password"
-              minLength={8}
-              maxLength={128}
-              placeholder={
-                register ? "At least 8 characters" : "Enter password"
-              }
-              autoComplete={register ? "new-password" : "current-password"}
-              required
-            />
-          </label>
+          <PasswordField
+            label="Password"
+            name="password"
+            minLength={8}
+            maxLength={128}
+            placeholder={
+              register ? "At least 8 characters" : "Enter password"
+            }
+            autoComplete={register ? "new-password" : "current-password"}
+            required
+          />
           {register && (
-            <label>
-              Confirm password
-              <input
-                name="repeat"
-                type="password"
-                required
-                autoComplete="new-password"
-              />
-            </label>
+            <PasswordField
+              label="Confirm password"
+              name="repeat"
+              required
+              autoComplete="new-password"
+            />
           )}
           {error && (
             <small role="alert" className="error">
@@ -436,35 +431,26 @@ export function Account({
           }}
         >
           {u.hasPassword && (
-            <label>
-              Current password
-              <input
-                required
-                type="password"
-                name="current"
-                autoComplete="current-password"
-              />
-            </label>
+            <PasswordField
+              label="Current password"
+              required
+              name="current"
+              autoComplete="current-password"
+            />
           )}
-          <label>
-            New password
-            <input
-              required
-              type="password"
-              minLength={8}
-              name="password"
-              autoComplete="new-password"
-            />
-          </label>
-          <label>
-            Confirm password
-            <input
-              required
-              type="password"
-              name="repeat"
-              autoComplete="new-password"
-            />
-          </label>
+          <PasswordField
+            label="New password"
+            required
+            minLength={8}
+            name="password"
+            autoComplete="new-password"
+          />
+          <PasswordField
+            label="Confirm password"
+            required
+            name="repeat"
+            autoComplete="new-password"
+          />
           {err && <small className="error">{err}</small>}
           <button className="primary" disabled={busy}>
             Save password
@@ -532,17 +518,14 @@ export function AddMember({
             autoComplete="off"
           />
         </label>
-        <label>
-          Initial password
-          <input
-            type="password"
-            name="password"
-            minLength={8}
-            maxLength={128}
-            required
-            autoComplete="new-password"
-          />
-        </label>
+        <PasswordField
+          label="Initial password"
+          name="password"
+          minLength={8}
+          maxLength={128}
+          required
+          autoComplete="new-password"
+        />
         <Assignment role={role} data={data} />
         <button className="primary" disabled={busy}>
           <UserPlus size={18} />
@@ -838,6 +821,7 @@ export function DoctorDesk({
       )}
       <Timing q={q} run={run} busy={busy} />
       <Delay q={q} />
+      <PrevisitReports q={q} />
       {selected && (
         <Chart
           q={q}

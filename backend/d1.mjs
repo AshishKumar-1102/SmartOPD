@@ -1,5 +1,6 @@
 import schema from "./schema.sql";
 import { ClinicError } from "../lib/clinic.ts";
+import { daysAhead } from "../lib/schedule.ts";
 
 // A 4 MiB report exceeds D1's 2 MB row limit. Store 1 MiB parts in one
 // transaction. Base64 avoids expanding every byte into a JSON number in D1.
@@ -16,7 +17,7 @@ function reports(db) {
       const now = Date.now();
       // Reclaim orphaned uploads as well as the normal reset/rollover cleanup.
       await db.prepare("DELETE FROM clinic_reports WHERE created < ?")
-        .bind(now - 86400000).run();
+        .bind(now - (daysAhead + 1) * 86400000).run();
       const used = await db.prepare("SELECT SUM(size) AS used FROM clinic_reports")
         .first("used");
       // Reserve room for queue changes even if the demo gets many large files.

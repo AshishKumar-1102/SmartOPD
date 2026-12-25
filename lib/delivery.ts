@@ -213,10 +213,12 @@ export async function deliver(
               "-" +
               v.number,
           });
+          const urgent = twoAhead || kind === "next" || kind === "called" ||
+            kind === "desk" || kind.startsWith("recall");
           const payload = await buildPushPayload(
             {
               data,
-              options: twoAhead ? { ttl: 60, urgency: "high" } : { ttl: 180 },
+              options: urgent ? { ttl: 60, urgency: "high" } : { ttl: 180 },
             },
             sub,
             vapid,
