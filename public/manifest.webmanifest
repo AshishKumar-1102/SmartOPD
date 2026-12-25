@@ -1,0 +1,7 @@
+{
+ "name":"SmartOPD · Hospital Network","short_name":"SmartOPD","id":"/","scope":"/","start_url":"/",
+ "display":"standalone","orientation":"any","background_color":"#f2f8f5","theme_color":"#164841",
+ "description":"Book a clinic token, track your place and receive queue alerts.",
+ "icons":[{"src":"/opd-192.png","type":"image/png","sizes":"192x192"},{"src":"/opd-512.png","type":"image/png","sizes":"512x512"},{"src":"/opd-mask.png","type":"image/png","sizes":"512x512","purpose":"maskable"}],
+ "shortcuts":[{"name":"My tokens","url":"/#tokens"},{"name":"Book a visit","url":"/#patient"}]
+}

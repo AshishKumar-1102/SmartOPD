@@ -1,0 +1,1321 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { randomUUID, generateKeyPairSync, sign } from "node:crypto";
+import { turn } from "../lib/turn.ts";
+import { handleClinic, today, googleProof } from "../backend/clinic.mjs";
+
+// Deterministic entropy for the six test digits only. The application has no bypass.
+const randomValues = globalThis.crypto.getRandomValues.bind(globalThis.crypto);
+test.mock.method(globalThis.crypto, "getRandomValues", (buffer) =>
+  buffer instanceof Uint8Array && buffer.length === 6
+    ? (buffer.set([0, 1, 9, 6, 4, 7]), buffer)
+    : randomValues(buffer),
+);
+const answer = "019647";
+function harness() {
+  const rows = new Map();
+  const store = {
+    async archives(offset) {
+      return [...rows.values()]
+        .filter((r) => r.id.startsWith("history:"))
+        .slice(offset, offset + 6);
+    },
+    async list() {
+      return [...rows.values()]
+        .filter((r) => r.id.startsWith("q:"))
+        .map((r) => ({ ...r }));
+    },
+    async read(id) {
+      return rows.get(id) || null;
+    },
+    async commit(id, revision, value) {
+      if ((rows.get(id)?.revision || 0) !== revision) return false;
+      rows.set(id, { id, revision: revision + 1, value });
+      return true;
+    },
+  };
+  const password = randomUUID();
+  const administrator = actor(store, "admin");
+  const api = (action = "read", opts = {}, privileged = false, status = 200) =>
+    (privileged ? administrator : actor(store, "patient"))(
+      action,
+      { email: "admin@example.com", name: "Clinic Admin", ...opts },
+      status,
+    );
+  const setup = async () => {
+    const signup = await api("setup", { password }, true);
+    assert.equal(signup.me, undefined);
+    return (await api("login", { password }, true)).doctors[0];
+  };
+  const command = (q, action, extra = {}, status = 200) =>
+    api(
+      action,
+      { code: q.code, revision: q.revision, round: q.round, ...extra },
+      true,
+      status,
+    );
+  return { api, setup, command, rows, password, store };
+}
+const booking = (q, name = "Example Visitor") => ({
+  code: q.code,
+  round: q.round,
+  name,
+  key: randomUUID().replaceAll("-", ""),
+  phone: "9876543210",
+  age: 25,
+  gender: "Female",
+});
+
+test("No public access to contact details, tracking keys or staff operations", async () => {
+  const { api } = harness();
+  const q = (await api()).doctors[0];
+  const input = booking(q);
+  const receipt = await api("book", input);
+  assert.equal(receipt.tickets.length, 1);
+  assert.equal(receipt.tickets[0].number, 29);
+  const snapshot = await api("read", { staff: true });
+  assert.equal(snapshot.staff, false);
+  for (const text of [
+    input.name,
+    input.phone,
+    input.key,
+    "visits",
+    "Demo patient",
+  ])
+    assert.ok(!JSON.stringify(snapshot).includes(text));
+  for (const action of [
+    "pause",
+    "skip",
+    "next",
+    "walk-in",
+    "edit",
+    "create",
+    "reset",
+    "restore",
+    "finish",
+  ])
+    await api(action, input, false, 401);
+  await api("cancel", { ...input, key: booking(q).key }, false, 409);
+  const result = await api("cancel", { ...input, keys: [input.key] });
+  assert.equal(result.tickets[0].status, "cancelled");
+  assert.ok(!result.doctors[0].waiting.includes(29));
+});
+test("Setup, sign-in, logout, failed passwords and lockout", async () => {
+  const { api, setup, password } = harness();
+  await setup();
+  assert.ok((await api("read", {}, true)).me.admin);
+  await api("setup", { password }, true, 409);
+  await api("logout", {}, true);
+  assert.equal((await api("read", {}, true)).me, undefined);
+  assert.ok((await api("login", { password }, true)).me.admin);
+  await api("logout", {}, true);
+  for (let n = 0; n < 5; n++)
+    await api("login", { password: "invalid-test" }, true, 401);
+  await api("login", { password }, true, 429);
+});
+test("Parallel bookings have unique serials. Retries return the original token.", async () => {
+  const { api } = harness();
+  const q = (await api()).doctors[0];
+  const inputs = Array.from({ length: 16 }, (_, i) =>
+    booking(q, "Patient " + i),
+  );
+  const results = await Promise.all(inputs.map((x) => api("book", x)));
+  const serials = results.map((r) => r.tickets[0].number);
+  assert.equal(new Set(serials).size, 16);
+  assert.equal((await api("book", inputs[0])).tickets[0].number, serials[0]);
+  await api("book", booking(q, "Patient 0"), false, 409);
+  assert.equal((await api()).doctors[0].waiting.length, 20);
+});
+test("Two staff actions on one revision cannot advance twice", async () => {
+  const { api, setup, command } = harness();
+  const q = await setup();
+  await Promise.all([command(q, "next"), command(q, "next", {}, 409)]);
+  const updated = (await api("read", {}, true)).doctors[0];
+  assert.equal(updated.served, 25);
+  assert.equal(updated.visits.filter((t) => t.status === "called").length, 1);
+  assert.equal(updated.visits.find((t) => t.number === 24).status, "completed");
+});
+test("Pause applies to staff and patients. Skipped tokens rejoin at the tail.", async () => {
+  const { setup, command, api } = harness();
+  let q = await setup();
+  q = (await command(q, "pause")).doctors[0];
+  await api("book", booking(q), false, 409);
+  await command(q, "walk-in", booking(q), 409);
+  await command(q, "next", {}, 409);
+  q = (await command(q, "pause")).doctors[0];
+  const key = q.visits.find((v) => v.number === 25).key;
+  q = (await command(q, "skip", { key })).doctors[0];
+  assert.ok(!q.waiting.includes(25));
+  q = (await command(q, "restore", { key })).doctors[0];
+  assert.equal(q.waiting.at(-1), 25);
+  q = (await command(q, "finish")).doctors[0];
+  assert.equal(q.served, null);
+  await command(
+    q,
+    "skip",
+    { key: q.visits.find((v) => v.number === 24).key },
+    409,
+  );
+});
+test("Reset invalidates prior tickets and empty queues do not display a stale number", async () => {
+  const { setup, command, api } = harness();
+  let q = await setup();
+  const old = booking(q);
+  q = (await command(q, "reset")).doctors[0];
+  assert.equal(q.served, null);
+  assert.equal(q.waiting.length, 0);
+  await api("book", old, false, 409);
+  await command(q, "next", {}, 409);
+  const walk = booking(q);
+  q = (await command(q, "walk-in", walk)).doctors[0];
+  assert.deepEqual(q.waiting, [1]);
+  const found = await api("read", { keys: [walk.key] });
+  assert.equal(found.tickets[0].name, walk.name);
+  q = (await command(q, "next")).doctors[0];
+  assert.equal(q.served, 1);
+  q = (await command(q, "finish")).doctors[0];
+  assert.equal(q.served, null);
+  await command(q, "reset");
+  assert.equal((await api("read", { keys: [walk.key] })).tickets.length, 0);
+});
+test("Input checks and doctor queue isolation", async () => {
+  const { api, setup, command } = harness();
+  const q = await setup();
+  for (const change of [
+    { phone: undefined },
+    { phone: "" },
+    { age: undefined },
+    { age: -1 },
+    { age: 121 },
+    { age: 5.5 },
+    { age: "22" },
+    { gender: undefined },
+    { gender: "" },
+    { gender: "not-an-option" },
+    { emergency: "true" },
+    { phone: "123" },
+    { phone: 55 },
+    { name: "  " },
+    { key: "a" },
+    { name: "<>x" },
+  ])
+    await api("book", { ...booking(q), ...change }, false, 400);
+  const add = {
+    hospital: "Example Hospital",
+    doctor: "Dr. Example",
+    code: "TEST",
+    room: "12",
+    minutes: 14,
+    threshold: 2,
+    specialty: "Testing",
+  };
+  await command(q, "create", { ...add, minutes: 0 }, 400);
+  const created = await command(q, "create", add);
+  const doctor = created.doctors.find((d) => d.code === add.code);
+  await command(q, "create", add, 409);
+  await command(doctor, "edit", { ...add, threshold: 5 });
+  const output = await api("book", booking(doctor));
+  assert.equal(output.doctors.find((d) => d.code === add.code).threshold, 5);
+  assert.deepEqual(output.doctors.find((d) => d.code === add.code).waiting, [
+    1,
+  ]);
+  assert.deepEqual(output.doctors[0].waiting, q.waiting);
+});
+test("India midnight rolls the queue and clears yesterday’s visits", async () => {
+  assert.equal(today(Date.parse("2026-02-01T18:29:59Z")), "2026-02-01");
+  assert.equal(today(Date.parse("2026-02-01T18:30:00Z")), "2026-02-02");
+  const { api, rows } = harness();
+  const q = (await api()).doctors[0];
+  const row = rows.get("q:" + q.code);
+  row.value = JSON.stringify({ ...JSON.parse(row.value), date: "2020-02-01" });
+  const fresh = (await api()).doctors[0];
+  assert.notEqual(fresh.round, q.round);
+  assert.deepEqual(fresh.waiting, []);
+});
+
+// Each actor has a separate cookie jar and can only use actions exposed by the API.
+function actor(store, portal, cookies = new Map()) {
+  const tab = randomUUID().replaceAll("-", "");
+  return async function send(
+    action = "read",
+    params = {},
+    status = 200,
+    upload,
+  ) {
+    if (portal === "admin") {
+      params = { adminKey: tab, ...params };
+      if (["login", "setup"].includes(action) && !("challenge" in params)) {
+        const proof = await send("captcha");
+        params = { challenge: proof.challenge, answer, ...params };
+      }
+    }
+    const req = new Request("https://example.test/api/clinic", {
+      method: "POST",
+      headers: {
+        "x-opd": "1",
+        "content-type": "application/json",
+        ...(upload
+          ? {
+              "content-type": "application/octet-stream",
+              "x-opd-file": encodeURIComponent(
+                JSON.stringify({ portal, action, ...params }),
+              ),
+            }
+          : {}),
+        cookie: [...cookies]
+          .map(([name, value]) => name + "=" + value)
+          .join("; "),
+      },
+      body: upload || JSON.stringify({ portal, action, ...params }),
+    });
+    const res = await handleClinic(req, store);
+    if (action === "download" && res.ok) {
+      assert.equal(res.status, status);
+      return res;
+    }
+    const body = await res.json();
+    assert.equal(
+      res.status,
+      status,
+      portal + " " + action + " " + (body.error || ""),
+    );
+    const cookie = res.headers.get("set-cookie");
+    if (cookie) {
+      assert.match(cookie, /HttpOnly; SameSite=Strict; Secure/);
+      const [name, value] = cookie.split(";")[0].split("=");
+      cookies.set(name, value);
+    }
+    return body;
+  };
+}
+const ref = (q) => ({ code: q.code, round: q.round, revision: q.revision });
+const account = () => ({
+  email: randomUUID() + "@example.com",
+  password: randomUUID(),
+  name: "Example User",
+});
+
+test("Patient accounts recover today's own tokens on a new device and keep the public display anonymous", async () => {
+  const { store } = harness();
+  const patient = actor(store, "patient"),
+    other = actor(store, "patient"),
+    secondDevice = actor(store, "patient");
+  const person = account();
+  const initial = await patient("register", person);
+  const q = initial.doctors[0],
+    input = booking(q);
+  const receipt = await patient("book", input);
+  assert.equal(receipt.tickets[0].owned, true);
+  await patient("next", ref(q), 403);
+  await patient("approve-member", { ...person, memberRole: "staff" }, 403);
+  assert.equal((await other("register", account())).tickets.length, 0);
+  assert.equal(
+    (
+      await secondDevice("login", {
+        ...person,
+        email: person.email.toUpperCase(),
+      })
+    ).tickets[0].key,
+    input.key,
+  );
+  const board = await patient("read", { portal: "display", keys: [input.key] });
+  assert.equal(board.tickets.length, 0);
+  assert.equal(board.me, undefined);
+  await patient("logout");
+  assert.equal((await patient()).tickets.length, 0);
+  await secondDevice("cancel", input);
+  await secondDevice("forget", input);
+  assert.equal((await secondDevice()).tickets.length, 0);
+});
+
+test("Only administrators assign staff and doctors. Roster access and queue changes follow the assignment and revocation", async () => {
+  const { store, api, setup } = harness();
+  const q = await setup();
+  const doc = actor(store, "doctor"),
+    desk = actor(store, "staff"),
+    doctorAccount = account(),
+    receptionist = account();
+  await doc("login", doctorAccount, 401);
+  await desk("login", receptionist, 401);
+  const unapproved = await doc("register", {
+    ...doctorAccount,
+    admin: true,
+    assigned: q.code,
+  });
+  assert.equal(unapproved.me, undefined);
+  assert.equal(unapproved.doctors[0].roster, undefined);
+  assert.equal((await desk("register", receptionist)).staff, false);
+  await desk("login", receptionist, 403);
+  await doc("login", doctorAccount, 403);
+  await doc("register", doctorAccount, 409);
+  const pending = (await api("read", {}, true)).members;
+  assert.equal(pending.filter((m) => m.pending).length, 2);
+  const doctorId = pending.find((a) => a.role === "doctor").id;
+  await api(
+    "approve-member",
+    {
+      member: pending.find((a) => a.role === "staff").id,
+      hospital: q.hospital,
+    },
+    true,
+  );
+  await desk("approve-member", { member: doctorId, assigned: q.code }, 403);
+  await api(
+    "approve-member",
+    { member: doctorId, assigned: "MISSING" },
+    true,
+    400,
+  );
+  const result = await api(
+    "approve-member",
+    { member: doctorId, assigned: q.code },
+    true,
+  );
+  assert.equal((await doc()).me, undefined);
+  const other = result.doctors[1];
+  const deskPage = await desk("login", receptionist);
+  assert.ok(deskPage.staff);
+  assert.equal(deskPage.members, undefined);
+  await desk("remove-member", { member: doctorId }, 403);
+  await desk("google-client", { clientId: "" }, 403);
+  const snapshot = await doc("login", doctorAccount);
+  assert.equal(snapshot.me.code, q.code);
+  assert.ok(snapshot.doctors[0].roster.length);
+  assert.equal(snapshot.doctors.filter((d) => d.roster).length, 1);
+  assert.equal(snapshot.doctors[0].visits, undefined);
+  assert.ok(
+    !JSON.stringify(snapshot).includes('"phone"') &&
+      !JSON.stringify(snapshot).includes('"key"'),
+  );
+  await doc("next", ref(other), 403);
+  await doc("reset", ref(q), 403);
+  const progressed = await doc("next", ref(q));
+  assert.equal(progressed.doctors[0].served, q.waiting[0]);
+  const skipped = await doc("skip", {
+    ...ref(progressed.doctors[0]),
+    number: q.waiting[1],
+  });
+  assert.ok(!skipped.doctors[0].waiting.includes(q.waiting[1]));
+  await api("remove-member", { member: doctorId }, true);
+  assert.equal((await doc()).me, undefined);
+  await doc("next", ref(skipped.doctors[0]), 401);
+});
+
+test("A real queue transition triggers next, then called, then clears. Paused and skipped visits never trigger next", async () => {
+  const { setup, api, command } = harness();
+  let q = await setup();
+  const input = booking(q);
+  const status = async () => {
+    const s = await api("read", { keys: [input.key] });
+    q = s.doctors[0];
+    return turn(q, s.tickets[0]);
+  };
+  await api("book", input);
+  assert.equal(await status(), null);
+  for (let i = 0; i < 4; i++) {
+    await command(q, "next");
+    assert.equal(await status(), i === 3 ? "next" : i === 1 ? "three" : null);
+  }
+  await command(q, "pause");
+  assert.equal(await status(), null);
+  await command(q, "pause");
+  assert.equal(await status(), "next");
+  await command(q, "skip", { key: input.key });
+  assert.equal(await status(), null);
+  await command(q, "restore", { key: input.key });
+  assert.equal(await status(), "next");
+  await command(q, "next");
+  assert.equal(await status(), "called");
+  await command(q, "finish");
+  assert.equal(await status(), null);
+});
+
+test("Google sign-in checks signed claims, rejects replay and requires staff to link from a password session", async (t) => {
+  const { store, setup } = harness();
+  await setup();
+  const patient = actor(store, "patient"),
+    doctor = actor(store, "doctor"),
+    staff = actor(store, "staff");
+  const { publicKey, privateKey } = generateKeyPairSync("rsa", {
+    modulusLength: 2048,
+  });
+  const encode = (obj) =>
+    Buffer.from(JSON.stringify(obj)).toString("base64url");
+  const { challenge, googleClient } = await patient("challenge");
+  const now = Math.floor(Date.now() / 1000);
+  const signed = (changes = {}) => {
+    const header = encode({ alg: "RS256", kid: "fixture" });
+    const claims = encode({
+      iss: "https://accounts.google.com",
+      sub: "fixture-user",
+      email: "opd@example.com",
+      email_verified: true,
+      iat: now,
+      exp: now + 90,
+      nonce: challenge,
+      aud: googleClient,
+      ...changes,
+    });
+    const message = header + "." + claims;
+    return (
+      message +
+      "." +
+      sign("sha256", Buffer.from(message), privateKey).toString("base64url")
+    );
+  };
+  for (const change of [
+    { nonce: "wrong" },
+    { aud: "different" },
+    { email_verified: false },
+    { iss: "https://example.org" },
+    { exp: now - 30 },
+  ])
+    await assert.rejects(() =>
+      googleProof(
+        signed(change),
+        googleClient,
+        challenge,
+        async () => publicKey,
+      ),
+    );
+  t.mock.method(globalThis, "fetch", async (url) => {
+    assert.equal(String(url), "https://www.googleapis.com/oauth2/v3/certs");
+    return Response.json({
+      keys: [
+        {
+          ...publicKey.export({ format: "jwk" }),
+          kid: "fixture",
+          alg: "RS256",
+          use: "sig",
+        },
+      ],
+    });
+  });
+  const google = await patient("google", { credential: signed() });
+  assert.equal(google.me.role, "patient");
+  assert.ok(google.me.linked);
+  await patient("logout");
+  await patient("google", { credential: signed() }, 401);
+  await doctor(
+    "google",
+    { credential: signed({ nonce: (await doctor("challenge")).challenge }) },
+    403,
+  );
+  const admin = account();
+  const { store: privateStore, setup: seed, api: manage } = harness();
+  const clinic = await seed();
+  const owner = actor(privateStore, "staff");
+  await manage(
+    "add-member",
+    { kind: "staff", ...admin, hospital: clinic.hospital },
+    true,
+  );
+  await owner("login", admin);
+  const link = async (action, email) =>
+    owner(
+      action,
+      {
+        credential: signed({
+          nonce: (await owner("challenge")).challenge,
+          email,
+        }),
+      },
+      email === admin.email ? 200 : 403,
+    );
+  await link("link-google", "other@example.com");
+  assert.ok((await link("link-google", admin.email)).me.linked);
+  await owner("logout");
+  assert.equal((await link("google", admin.email)).me.role, "staff");
+  await staff("google", { credential: "invalid" }, 401);
+});
+
+test("Existing password-only administrator must authenticate to attach an email. Password changes revoke older sessions", async () => {
+  const { store, setup, rows, password } = harness();
+  await setup();
+  const row = rows.get("staff"),
+    { salt, password: hash } = JSON.parse(row.value).accounts[0];
+  row.value = JSON.stringify({
+    salt,
+    password: hash,
+    failures: 0,
+    lockedUntil: 0,
+    sessions: [],
+  });
+  const first = actor(store, "admin"),
+    second = actor(store, "admin"),
+    details = { email: "admin@example.org", password };
+  assert.ok((await first()).legacy);
+  await first("login", account(), 401);
+  assert.ok((await first("login", details)).me.admin);
+  assert.equal((await second()).legacy, false);
+  await second("login", details);
+  const replacement = randomUUID();
+  await second("password", { current: password, password: replacement });
+  assert.equal((await first()).me, undefined);
+  await first("login", details, 401);
+  assert.ok(
+    (await first("login", { ...details, password: replacement })).me.admin,
+  );
+});
+
+test("Only a verified site owner may bootstrap a public installation", async () => {
+  const { store } = harness();
+  store.config = {
+    origin: "https://example.test",
+    ownerOnly: true,
+    isOwner: false,
+  };
+  const desk = actor(store, "admin");
+  assert.equal((await desk()).ownerRequired, true);
+  await desk("setup", account(), 403);
+  const person = account();
+  const falseClaim = { ...person, password: randomUUID() };
+  await actor(store, "staff")("register", falseClaim);
+  store.config.isOwner = true;
+  assert.equal((await desk("setup", person)).me, undefined);
+  await desk("login", falseClaim, 401);
+  assert.ok((await desk("login", person)).me.admin);
+});
+
+test("Priority and one-time two-slot hold preserve serials and the active consultation", async () => {
+  const { api, setup, command } = harness();
+  let q = await setup();
+  const v = (n) => q.visits.find((t) => t.number === n);
+  const item = () => ({ code: q.code, round: q.round, key: v(25).key });
+  await api("hold", item());
+  await api("hold", item(), false, 409);
+  q = (await api("read", {}, true)).doctors[0];
+  assert.deepEqual(q.waiting, [26, 27, 25, 28]);
+  q = (await command(q, "priority", { key: v(28).key, reason: "Pregnancy" }))
+    .doctors[0];
+  q = (await command(q, "priority", { key: v(27).key, reason: "Emergency" }))
+    .doctors[0];
+  assert.deepEqual(q.waiting, [27, 28, 26, 25]);
+  assert.equal(q.served, 24);
+  const publicData = await api("read", { keys: [v(27).key] });
+  assert.ok(!JSON.stringify(publicData).includes("Emergency"));
+  q = (await command(q, "delay", { delay: 15 })).doctors[0];
+  assert.ok(q.delayUntil > Date.now() + 14 * 60000);
+  assert.equal((await api()).doctors[0].delay, "Stepped out");
+  q = (await command(q, "delay", { delay: 0 })).doctors[0];
+  assert.equal(q.delayUntil, 0);
+  assert.ok(
+    q.audit.some((e) => e.action.includes("Emergency") && e.role === "admin"),
+  );
+});
+
+test("No show requires two recalls and a third timeout. Requeue and confirmed arrival stop the timer", async () => {
+  const { api, setup, command, rows } = harness();
+  let q = await setup();
+  q = (await command(q, "timer", { minutes: 1 })).doctors[0];
+  q = (await command(q, "next")).doctors[0];
+  const timeOut = async () => {
+    const row = rows.get("q:" + q.code),
+      entry = JSON.parse(row.value);
+    entry.visits.find((v) => v.status === "called").deadline = Date.now() - 10;
+    row.value = JSON.stringify(entry);
+    q = (await api("read", {}, true)).doctors[0];
+  };
+  const token = () => q.visits.find((v) => v.number === 25);
+  await timeOut();
+  assert.equal(token().recalls, 1);
+  await timeOut();
+  assert.equal(token().recalls, 2);
+  assert.equal(q.served, 25);
+  await timeOut();
+  assert.equal(q.served, null);
+  assert.equal(token().status, "missed");
+  q = (await command(q, "restore", { key: token().key })).doctors[0];
+  assert.equal(q.waiting.at(-1), 25);
+  q = (await command(q, "next")).doctors[0];
+  const key = q.visits.find((v) => v.number === 26).key;
+  q = (await command(q, "check-in", { key })).doctors[0];
+  const confirmed = q.visits.find((v) => v.number === 26);
+  assert.ok(confirmed.responded);
+  assert.equal(confirmed.deadline, undefined);
+  assert.ok(
+    q.audit.some((e) => e.role === "system" && e.action === "Marked missed"),
+  );
+});
+
+test("Patient upload, physician access, summary history and service routing keep one token without disclosing files or notes via receipt", async () => {
+  const { store, setup, api, command } = harness();
+  const files = new Map();
+  store.files = {
+    async clear(ids) {
+      ids.forEach((id) => files.delete(id));
+    },
+    async put(k, b) {
+      files.set(k, b);
+    },
+    async get(k) {
+      return files.get(k)?.slice().buffer;
+    },
+    async remove(k) {
+      files.delete(k);
+    },
+  };
+  let q = await setup();
+  q = (await command(q, "reset")).doctors[0];
+  const patient = actor(store, "patient"),
+    doctor = actor(store, "doctor"),
+    stranger = actor(store, "patient"),
+    other = actor(store, "doctor");
+  const d = account(),
+    o = account();
+  for (const [actor, account, assigned] of [
+    [doctor, d, q.code],
+    [other, o, "DOC102"],
+  ]) {
+    await actor("register", account);
+    const { members } = await api("read", {}, true);
+    await api(
+      "approve-member",
+      { member: members.find((m) => m.email === account.email).id, assigned },
+      true,
+    );
+  }
+  await stranger("register", account());
+  await doctor("login", d);
+  await other("login", o);
+  const params = booking(q);
+  await patient("book", params);
+  const upload = { ...params, name: "example-report.pdf" };
+  const bytes = Buffer.from("%PDF-1.6\n" + "synthetic test data".repeat(8));
+  await stranger("upload", upload, 403, bytes);
+  await patient("upload", upload, 400, Buffer.from("not a document"));
+  await patient("upload", upload, 200, bytes);
+  q = (await doctor()).doctors[0];
+  const file = q.roster[0].files[0];
+  assert.equal(file.name, upload.name);
+  const which = { ...ref(q), number: 1, file: file.id };
+  await other("download", which, 403);
+  await stranger("download", { ...which, key: params.key }, 403);
+  const read = await doctor("download", which);
+  assert.equal(read.headers.get("content-type"), "application/pdf");
+  assert.deepEqual(Buffer.from(await read.arrayBuffer()), bytes);
+  q = (await doctor("next", ref(q))).doctors[0];
+  q = (
+    await doctor("summary", {
+      ...ref(q),
+      number: 1,
+      diagnosis: "Synthetic example",
+      medicines: "Test field",
+      dosage: "Test directions",
+      followUp: "2099-06-02",
+    })
+  ).doctors[0];
+  assert.equal((await patient()).history[0].diagnosis, "Synthetic example");
+  assert.equal((await stranger()).history.length, 0);
+  const publicData = JSON.stringify(await api("read", { keys: [params.key] }));
+  for (const label of [file.id, upload.name, "Synthetic example"])
+    assert.ok(!publicData.includes(label));
+  q = (await doctor("route", { ...ref(q), number: 1, stage: "ECG" }))
+    .doctors[0];
+  assert.equal(q.served, null);
+  assert.equal((await patient()).tickets[0].stage, "ECG");
+  q = (await api("read", {}, true)).doctors[0];
+  assert.ok(JSON.stringify(q).includes("Synthetic example"));
+  assert.equal(
+    (await api("archive", {}, true)).notes[0].diagnosis,
+    "Synthetic example",
+  );
+  const desk = actor(store, "staff"),
+    employee = account();
+  await api(
+    "add-member",
+    { kind: "staff", ...employee, hospital: q.hospital },
+    true,
+  );
+  const office = await desk("login", employee);
+  assert.ok(!JSON.stringify(office).includes("Synthetic example"));
+  await desk("archive", {}, 403);
+  await desk("download", { ...which, key: params.key }, 403);
+  const privateReport = await api(
+    "download",
+    { ...which, key: params.key },
+    true,
+  );
+  assert.deepEqual(Buffer.from(await privateReport.arrayBuffer()), bytes);
+  q = (
+    await command(q, "payment", { key: params.key, method: "UPI", amount: 350 })
+  ).doctors[0];
+  assert.equal((await patient()).tickets[0].fee.amount, 350);
+  q = (await command(q, "desk-next", { key: params.key })).doctors[0];
+  assert.ok((await patient()).tickets[0].serviceCalled);
+  q = (await command(q, "desk-finish", { key: params.key })).doctors[0];
+  assert.equal((await patient()).tickets[0].status, "completed");
+  await command(q, "reset");
+  assert.equal(files.size, 0);
+  assert.equal((await patient()).history.length, 1);
+  assert.equal((await patient()).tickets.length, 0);
+});
+
+test("Web Push creates encrypted deliveries for booking, three ahead, next and called without sending to untrusted hosts", async (t) => {
+  const { store, api, setup, command } = harness();
+  const pair = () =>
+    generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey.export({
+      format: "jwk",
+    });
+  const pub = (k) =>
+    Buffer.concat([
+      Buffer.from([4]),
+      Buffer.from(k.x, "base64url"),
+      Buffer.from(k.y, "base64url"),
+    ]).toString("base64url");
+  const server = pair(),
+    browser = pair();
+  store.config = {
+    origin: "https://example.test",
+    VAPID_PUBLIC: pub(server),
+    VAPID_PRIVATE: server.d,
+  };
+  const endpoint = "https://fcm.googleapis.com/fcm/send/test-only";
+  const subscription = {
+    endpoint,
+    keys: {
+      auth: Buffer.alloc(16, 2).toString("base64url"),
+      p256dh: pub(browser),
+    },
+  };
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    calls.push({ url, options });
+    return new Response(null, { status: 201 });
+  });
+  let q = await setup();
+  const input = booking(q);
+  await api("book", { ...input, subscription });
+  const refresh = async () => (await api("read", {}, true)).doctors[0];
+  q = await refresh();
+  await api(
+    "alerts",
+    {
+      ...input,
+      subscription: {
+        ...subscription,
+        endpoint: "https://unrelated.example.com/push",
+      },
+    },
+    false,
+    400,
+  );
+  for (let i = 0; i < 5; i++) q = (await command(q, "next")).doctors[0];
+  assert.equal(calls.length, 4);
+  for (const c of calls) {
+    assert.equal(c.url, endpoint);
+    assert.ok(c.options.body.byteLength > 50);
+    assert.equal(
+      new Headers(c.options.headers).get("content-encoding"),
+      "aes128gcm",
+    );
+  }
+  assert.ok(!JSON.stringify(await refresh()).includes(endpoint));
+});
+
+test("Opt-in email sends the three milestones with no clinical details, and leaves no email in public responses", async (t) => {
+  const { store, setup, command, api, rows } = harness();
+  let q = await setup();
+  const patient = actor(store, "patient"),
+    person = account();
+  await patient("register", person);
+  const row = rows.get("staff"),
+    dir = JSON.parse(row.value);
+  dir.accounts.find((u) => u.role === "patient").google =
+    "verified-test-account";
+  row.value = JSON.stringify(dir);
+  store.config = {
+    origin: "https://example.test",
+    RESEND_FROM: "notify@example.test",
+    RESEND_API_KEY: "test-only",
+  };
+  const emails = [];
+  t.mock.method(globalThis, "fetch", async (url, p) => {
+    emails.push({ url, ...JSON.parse(p.body) });
+    return Response.json({ id: "example" });
+  });
+  const input = booking(q);
+  await patient("book", { ...input, mail: true });
+  q = (await api("read", {}, true)).doctors[0];
+  for (let i = 0; i < 5; i++) q = (await command(q, "next")).doctors[0];
+  assert.equal(emails.length, 3);
+  assert.ok(emails[0].text.includes("booked"));
+  assert.ok(emails[1].text.includes("3 patients"));
+  assert.ok(emails[2].text.includes("your turn"));
+  for (const mail of emails) {
+    assert.equal(mail.to[0], person.email);
+    assert.ok(!mail.text.includes(input.name));
+    assert.ok(!mail.text.includes(input.key));
+  }
+  assert.ok(
+    !JSON.stringify(await api("read", { keys: [input.key] })).includes(
+      person.email,
+    ),
+  );
+});
+
+test("No-login booking, emergency review, private demographics and confirmed priority ordering", async () => {
+  const { api, setup, command, store } = harness();
+  let q = await setup();
+  const guest = actor(store, "patient"),
+    another = actor(store, "patient"),
+    doc = actor(store, "doctor");
+  const person = account();
+  await doc("register", person);
+  const member = (await api("read", {}, true)).members[0].id;
+  await api("approve-member", { member, assigned: q.code }, true);
+  await doc("login", person);
+  const input = {
+    ...booking(q, "Baby Example"),
+    age: 0,
+    phone: "+91 98765 43210",
+    emergency: true,
+  };
+  const booked = await guest("book", input);
+  assert.equal(booked.me, undefined);
+  assert.equal(booked.tickets[0].emergencyRequested, true);
+  assert.equal(booked.doctors[0].served, 24);
+  assert.deepEqual(booked.doctors[0].waiting, [29, 25, 26, 27, 28]);
+  assert.equal((await guest()).tickets[0].owned, true);
+  assert.equal((await another()).tickets.length, 0);
+  const shared = (await another("read", { keys: [input.key] })).tickets[0];
+  for (const k of [
+    "phone",
+    "age",
+    "gender",
+    "emergencyRequested",
+    "priority",
+    "files",
+    "fee",
+    "note",
+  ])
+    assert.equal(shared[k], undefined);
+  assert.equal(shared.owned, false);
+  assert.equal((await guest("book", input)).tickets.length, 1);
+  await another("book", { ...booking(q, "Another visitor"), emergency: true });
+  await api("book", { ...booking(q, "Ordinary"), priority: "Emergency" });
+  q = (await api("read", {}, true)).doctors[0];
+  assert.deepEqual(q.waiting, [29, 30, 25, 26, 27, 28, 31]);
+  const v = q.visits.find((v) => v.key === input.key);
+  assert.equal(v.age, 0);
+  assert.equal(v.gender, "Female");
+  assert.equal(v.phone, "9876543210");
+  assert.equal(v.emergencyRequested, true);
+  assert.ok(
+    q.audit.some((e) => e.number === 29 && e.action.includes("Emergency")),
+  );
+  const roster = (await doc()).doctors[0].roster.find((v) => v.number === 29);
+  assert.equal(roster.age, 0);
+  assert.equal(roster.gender, "Female");
+  assert.equal(roster.phone, undefined);
+  assert.ok(roster.emergencyRequested);
+  q = (
+    await command(q, "priority", {
+      key: q.visits.find((v) => v.number === 26).key,
+      reason: "Emergency",
+    })
+  ).doctors[0];
+  assert.deepEqual(q.waiting, [26, 29, 30, 25, 27, 28, 31]);
+  q = (await command(q, "priority", { key: v.key, reason: "" })).doctors[0];
+  assert.equal((await guest()).tickets[0].emergencyRequested, undefined);
+  assert.deepEqual(q.waiting, [26, 30, 25, 27, 28, 31, 29]);
+  q = (await command(q, "next")).doctors[0];
+  assert.equal(q.served, 26);
+  assert.equal((await guest("read", { portal: "display" })).tickets.length, 0);
+});
+test("Declined team applicants have no access and may reapply", async () => {
+  const { setup, api, store } = harness();
+  await setup();
+  const desk = actor(store, "staff");
+  const person = account();
+  await desk("register", person);
+  const request = (await api("read", {}, true)).members[0];
+  await api("remove-member", { member: request.id }, true);
+  await desk("login", person, 401);
+  await desk("register", person);
+  await api("approve-member", { member: request.id }, true, 409);
+  await desk("login", person, 403);
+});
+
+test("Clearing patient access from a shared browser keeps the visit and the team account intact", async () => {
+  const { store, api, setup } = harness();
+  const q = await setup();
+  const device = actor(store, "patient");
+  const ticket = booking(q);
+  await device("book", ticket);
+  assert.equal((await device()).tickets.length, 1);
+  assert.equal(
+    (await device("logout", { keys: [ticket.key] })).tickets.length,
+    0,
+  );
+  assert.equal((await device()).tickets.length, 0);
+  const tracking = (await device("read", { keys: [ticket.key] })).tickets[0];
+  assert.equal(tracking.owned, false);
+  assert.equal(tracking.status, "waiting");
+  const clinic = await api("read", {}, true);
+  assert.ok(clinic.me.admin);
+  assert.equal(clinic.doctors[0].waiting.at(-1), 29);
+});
+
+test("Administrator CAPTCHA requires the issuing browser, a fresh answer, password and a separate tab session", async () => {
+  const { setup, store, password, rows } = harness();
+  await setup();
+  const a = actor(store, "admin"),
+    b = actor(store, "admin");
+  const id = { email: "admin@example.com", password };
+  await a("login", { ...id, challenge: "" }, 403);
+  const challenge = await a("captcha");
+  assert.ok(challenge.image.startsWith("data:image/"));
+  assert.ok(challenge.audio.startsWith("data:audio/wav"));
+  assert.equal(challenge.answer, undefined);
+  const attempt = { ...id, challenge: challenge.challenge, answer };
+  await b("login", attempt, 403);
+  await a("login", { ...attempt, answer: "" }, 403);
+  await a("login", attempt, 403);
+  const stale = await a("captcha");
+  const row = rows.get("admin-captcha");
+  row.value = JSON.stringify(
+    JSON.parse(row.value).map((c) => ({ ...c, expires: Date.now() - 1 })),
+  );
+  await a("login", { ...attempt, challenge: stale.challenge }, 403);
+  const fresh = { ...attempt, challenge: (await a("captcha")).challenge };
+  assert.equal((await a("login", fresh)).me.role, "admin");
+  await a("login", fresh, 403);
+  assert.equal(
+    (await a("read", { adminKey: randomUUID().replaceAll("-", "") })).me,
+    undefined,
+  );
+  for (const portal of ["staff", "doctor", "patient", "display"]) {
+    const snapshot = await a("read", { portal });
+    assert.equal(snapshot.members, undefined);
+    assert.equal(snapshot.patients, undefined);
+    assert.equal(snapshot.me, undefined);
+  }
+  for (const action of ["register", "challenge", "google", "link-google"])
+    await a(action, id, 403);
+});
+test("Old staff administrator moves to Administration and must sign in again", async () => {
+  const { setup, store, rows, password } = harness();
+  await setup();
+  const row = rows.get("staff"),
+    old = JSON.parse(row.value);
+  old.accounts[0].role = "staff";
+  old.accounts[0].google = "legacy";
+  row.value = JSON.stringify(old);
+  const id = { email: "admin@example.com", password };
+  await actor(store, "staff")("login", id, 401);
+  const migrated = await actor(store, "admin")("login", id);
+  assert.equal(migrated.me.role, "admin");
+  assert.equal(migrated.me.linked, false);
+  assert.equal(JSON.parse(row.value).accounts[0].role, "staff");
+  assert.equal(JSON.parse(rows.get("staff").value).accounts[0].role, "admin");
+});
+test("Hospital separation, direct enrollment and unlisting preserve existing visits", async () => {
+  const { api, setup, store, command } = harness();
+  let q = await setup();
+  const pub = await api();
+  assert.ok(new Set(pub.doctors.map((d) => d.hospital)).size >= 3);
+  const other = pub.doctors.find((d) => d.hospital !== q.hospital);
+  const employee = account();
+  const desk = actor(store, "staff");
+  const result = await api(
+    "add-member",
+    { ...employee, kind: "staff", hospital: other.hospital },
+    true,
+  );
+  const roster = await desk("login", employee);
+  assert.ok(roster.doctors.every((d) => d.hospital === other.hospital));
+  assert.equal(roster.members, undefined);
+  assert.equal(roster.patients, undefined);
+  await desk("pause", ref(q), 403);
+  await desk("setup", account(), 403);
+  await desk("add-member", { kind: "staff", ...account() }, 403);
+  for (const action of ["reset", "create", "edit", "listing"])
+    await desk(action, ref(other), 403);
+  await desk("archive", {}, 403);
+  await api("book", { ...booking(q), hospital: other.hospital }, false, 409);
+  const guest = actor(store, "patient");
+  await guest("book", { ...booking(q), hospital: q.hospital });
+  q = (await api("read", {}, true)).doctors[0];
+  q = (await command(q, "listing", { hidden: true })).doctors[0];
+  assert.equal(q.hidden, true);
+  await guest("book", booking(q, "Second"), 409);
+  assert.equal((await guest()).tickets[0].number, 29);
+  await api("remove-member", { member: result.members[0].id }, true);
+  assert.equal((await desk()).me, undefined);
+  const doc = actor(store, "doctor"),
+    identity = account();
+  const created = await api(
+    "add-member",
+    { kind: "doctor", ...identity, assigned: other.code },
+    true,
+  );
+  assert.equal((await doc("login", identity)).me.code, other.code);
+  await doc("remove-member", { member: created.members[0].id }, 403);
+  await api("remove-member", { member: created.members[0].id }, true);
+  assert.equal((await doc()).me, undefined);
+});
+
+// A browser shares cookies across tabs. Changes outside the active form must
+// never desynchronise its displayed digits from the submitted challenge.
+test("Two open Administration tabs can each submit the challenge they see", async () => {
+  const { store } = harness();
+  const jar = new Map();
+  const first = actor(store, "admin", jar);
+  const second = actor(store, "admin", jar);
+  const user = account();
+  const a = await first("captcha");
+  const b = await second("captcha");
+  assert.notEqual(a.challenge, b.challenge);
+  await first("setup", { ...user, challenge: a.challenge, answer });
+  const loggedIn = await second("login", {
+    ...user,
+    challenge: b.challenge,
+    answer,
+  });
+  assert.equal(loggedIn.me.role, "admin");
+  assert.equal((await first()).me, undefined);
+  assert.equal((await second()).me.role, "admin");
+});
+
+test("Admin setup and login validate the visible code even if a CAPTCHA cookie is dropped", async () => {
+  const { store } = harness();
+  const jar = new Map();
+  const admin = actor(store, "admin", jar);
+  const user = account();
+  for (const action of ["setup", "login"]) {
+    const { challenge } = await admin("captcha");
+    jar.clear();
+    const response = await admin(action, { ...user, challenge, answer });
+    if (action === "setup") assert.equal(response.me, undefined);
+    else assert.equal(response.me.role, "admin");
+  }
+  assert.ok(jar.has("smartopd_admin"));
+  assert.equal((await admin()).me.role, "admin");
+  jar.clear();
+  assert.equal((await admin()).me, undefined);
+});
+
+test("A late CAPTCHA response cannot invalidate a different displayed challenge", async () => {
+  const { store, setup, password } = harness();
+  await setup();
+  const admin = actor(store, "admin");
+  const displayed = await admin("captcha");
+  await admin("captcha");
+  const payload = {
+    challenge: displayed.challenge,
+    answer,
+    email: "admin@example.com",
+    password,
+  };
+  const ok = await admin("login", payload);
+  assert.equal(ok.me.role, "admin");
+  await admin("login", payload, 403);
+});
+
+test("Refreshing the CAPTCHA retires only its predecessor and preserves leading zeroes", async () => {
+  const { store, setup, password } = harness();
+  await setup();
+  const a = actor(store, "admin");
+  const b = actor(store, "admin");
+  const creds = { email: "admin@example.com", password };
+  await a("captcha", { adminKey: "" }, 400);
+  const old = await a("captcha");
+  const current = await a("captcha", { replaceChallenge: old.challenge });
+  const stale = await a(
+    "login",
+    { ...creds, challenge: old.challenge, answer },
+    403,
+  );
+  assert.match(stale.error, /expired or was already used/);
+  await b("captcha", { replaceChallenge: current.challenge });
+  const bad = await a(
+    "login",
+    { ...creds, challenge: current.challenge, answer: "019646" },
+    403,
+  );
+  assert.match(bad.error, /digits did not match/);
+  await a("login", { ...creds, challenge: current.challenge, answer }, 403);
+  const fresh = await a("captcha");
+  assert.ok(fresh.expiresIn > 0 && fresh.expiresIn <= 180000);
+  const successful = await a("login", {
+    ...creds,
+    challenge: fresh.challenge,
+    answer: "019647",
+  });
+  assert.equal(successful.me.role, "admin");
+});
+
+test("A valid CAPTCHA still requires the correct password and cannot be reused after a wrong password", async () => {
+  const { store, setup, password } = harness();
+  await setup();
+  const admin = actor(store, "admin");
+  const { challenge } = await admin("captcha");
+  const attempt = { email: "admin@example.com", challenge, answer, password };
+  const bad = await admin("login", { ...attempt, password: randomUUID() }, 401);
+  assert.match(bad.error, /email or password/);
+  await admin("login", attempt, 403);
+  assert.equal((await admin()).me, undefined);
+  const retry = { ...attempt, challenge: (await admin("captcha")).challenge };
+  assert.equal((await admin("login", retry)).me.role, "admin");
+});
+
+function clinicClock(t, when = "2027-02-18T08:00") {
+  let now = Date.parse(when + ":00+05:30");
+  t.mock.method(Date, "now", () => now);
+  return (next) => {
+    now = Date.parse(next + ":00+05:30");
+  };
+}
+
+test("A scheduled visit survives reset and India midnight, then enters once at the requested time", async (t) => {
+  const at = clinicClock(t, "2027-02-18T23:59");
+  const { setup, store, api, command, password } = harness();
+  let q = await setup();
+  const guest = actor(store, "patient");
+  const input = { ...booking(q), visitDate: "2027-02-19", slot: "11:00" };
+  const booked = await guest("book", input);
+  assert.deepEqual(booked.doctors[0].waiting, q.waiting);
+  assert.equal(booked.tickets[0].status, "scheduled");
+  assert.equal(booked.tickets[0].number, 1);
+  assert.equal(booked.doctors[0].upcoming, undefined);
+  assert.ok(!JSON.stringify(await api()).includes(input.name));
+  q = (await api("read", {}, true)).doctors[0];
+  assert.equal(q.upcoming[0].slot, input.slot);
+  assert.equal(q.bookingHours[23], 1);
+  assert.equal(booked.doctors[0].bookingHours, undefined);
+  await command(q, "reset");
+  at("2027-02-19T00:00");
+  q = (await guest()).doctors[0];
+  assert.deepEqual(q.waiting, []);
+  assert.equal((await guest()).tickets[0].key, input.key);
+  const walk = await api("book", booking(q, "Visitor Two"));
+  assert.deepEqual(walk.doctors[0].waiting, [2]);
+  at("2027-02-19T10:59");
+  assert.equal((await guest()).tickets[0].status, "scheduled");
+  at("2027-02-19T11:00");
+  const [x, y] = await Promise.all([guest(), guest()]);
+  for (const snap of [x, y]) {
+    assert.deepEqual(snap.doctors[0].waiting, [2, 1]);
+    assert.equal(snap.tickets[0].status, "waiting");
+    assert.equal(snap.tickets[0].slot, "11:00");
+    assert.equal(snap.tickets[0].joinedAt, Date.now());
+  }
+  assert.equal((await guest()).tickets.length, 1);
+  // The simulated day change also expires our administrator session.
+  assert.equal(
+    (await api("read", {}, true)).doctors[0].bookingHours,
+    undefined,
+  );
+  const counts = (await api("login", { password }, true)).doctors[0]
+    .bookingHours;
+  assert.equal(counts[0], 1);
+  assert.equal(counts[23], 0);
+});
+
+test("Date bounds, stale slots, duplicates and emergency rules are checked by the server", async (t) => {
+  clinicClock(t, "2027-02-18T11:15");
+  const { setup, store, api } = harness();
+  const q = await setup();
+  const guest = actor(store, "patient");
+  for (const [visitDate, slot, status] of [
+    ["2027-02-17", "12:00", 400],
+    ["2027-02-30", "15:00", 400],
+    ["2027-03-05", "12:00", 400],
+    ["2027-02-18", "11:00", 409],
+    ["2027-02-19", "now", 400],
+    ["2027-02-19", "09:30", 400],
+    ["2027-02-19", "17:00", 400],
+    ["2027-02-19", null, 400],
+    ["", "12:00", 400],
+  ])
+    await guest("book", { ...booking(q), visitDate, slot }, status);
+  const future = { ...booking(q), visitDate: "2027-03-04", slot: "12:00" };
+  await guest("book", { ...future, emergency: true }, 400);
+  await api("walk-in", future, true, 400);
+  await guest("book", future);
+  assert.equal((await guest("book", future)).tickets.length, 1);
+  await guest("book", { ...future, key: booking(q).key, slot: "13:00" }, 409);
+  const emergency = await guest("book", {
+    ...booking(q),
+    emergency: true,
+    slot: "now",
+    visitDate: q.date,
+  });
+  assert.equal(emergency.doctors[0].waiting[0], 29);
+  assert.equal(
+    emergency.tickets.find((v) => v.emergencyRequested).status,
+    "waiting",
+  );
+});
+
+test("Concurrent slot requests respect capacity and cancelling releases a place without reusing its code", async (t) => {
+  const at = clinicClock(t, "2027-02-18T09:54");
+  const { setup, store, api, command } = harness();
+  const q = await setup();
+  const capacity = Math.max(1, Math.floor(60 / q.minutes));
+  const slot = { visitDate: q.date, slot: "10:00" };
+  for (let i = 1; i < capacity; i++)
+    await api("book", { ...booking(q, "Reserved " + i), ...slot });
+  const first = actor(store, "patient");
+  const a = { ...booking(q, "First"), ...slot };
+  const both = await Promise.allSettled([
+    first("book", a),
+    api("book", { ...booking(q, "Second"), ...slot }),
+  ]);
+  assert.equal(both.filter((v) => v.status === "fulfilled").length, 1);
+  assert.match(
+    String(both.find((v) => v.status === "rejected").reason),
+    /time slot is full/,
+  );
+  const updated = (await api("read", {}, true)).doctors[0];
+  assert.ok(updated.fullSlots.includes(q.date + " 10:00"));
+  assert.equal(updated.upcoming.length, capacity);
+  const v = updated.upcoming[0];
+  await api("cancel", { ...ref(updated), key: v.key }, true);
+  const replacement = await api("book", {
+    ...booking(q, "New visitor"),
+    ...slot,
+  });
+  assert.equal(replacement.tickets[0].number, 29 + capacity);
+  let now = (await api("read", {}, true)).doctors[0];
+  await command(now, "reset");
+  now = (await api("read", {}, true)).doctors[0];
+  assert.deepEqual(now.waiting, []);
+  assert.equal(now.upcoming.length, capacity);
+  at("2027-02-18T10:01");
+  const active = (await api("read", {}, true)).doctors[0];
+  assert.equal(active.waiting.length, capacity);
+  assert.ok(!active.waiting.includes(v.number));
+  assert.equal(active.upcoming.length, 0);
+});
+
+test("Only assigned staff, doctors and administration see scheduled visits", async (t) => {
+  clinicClock(t);
+  const { setup, store, api } = harness();
+  const q = await setup();
+  const scheduled = { ...booking(q), slot: "15:00", visitDate: q.date };
+  await api("book", scheduled);
+  const admin = await api("read", {}, true);
+  assert.equal(admin.doctors[0].upcoming[0].key, scheduled.key);
+  const other = admin.doctors.find((d) => d.hospital !== q.hospital);
+  for (const [kind, assignment, visible] of [
+    ["doctor", { assigned: q.code }, true],
+    ["doctor", { assigned: other.code }, false],
+    ["staff", { hospital: q.hospital }, true],
+    ["staff", { hospital: other.hospital }, false],
+  ]) {
+    const credentials = account();
+    await api("add-member", { kind, ...credentials, ...assignment }, true);
+    const team = await actor(store, kind)("login", credentials);
+    const pending = team.doctors.flatMap((d) => d.upcoming || []);
+    assert.equal(pending.length, visible ? 1 : 0);
+    if (visible && kind === "doctor") {
+      assert.equal(pending[0].key, undefined);
+      assert.equal(pending[0].phone, undefined);
+    }
+  }
+  const publicBoard = JSON.stringify(await api("read", { portal: "display" }));
+  assert.ok(!publicBoard.includes(scheduled.name));
+  assert.ok(!publicBoard.includes(scheduled.key));
+});

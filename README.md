@@ -1,0 +1,143 @@
+# SmartOPD • Hospital Network
+
+Book a token, follow your place in line, and manage an outpatient clinic queue. This is a college project demo. Use fictional patient details only.
+
+## Run on Windows
+
+1. Extract the entire ZIP. Keep the folder together.
+2. Make sure Node.js 22.13 or later is installed. Node.js 24 is recommended. Check with `node -v`.
+3. Double-click `START-SmartOPD.cmd`. Keep the terminal open during the demo.
+4. Open [the role picker](http://127.0.0.1:5000/) if the browser does not open automatically.
+5. Choose **Administration**. Set a name, email and password of at least eight characters. Enter the six CAPTCHA digits and select **Create administrator**. Sign in separately with that email, password and a new CAPTCHA. Keep your password private.
+6. Press Ctrl+C in the terminal when you finish.
+
+The app is prebuilt. Local queue management and email/password sign-in work offline without installing packages. Google sign-in requires internet access. On Windows, macOS or Linux, you can also start it from the extracted project folder with `node server.mjs`. Some Node releases print an experimental SQLite warning at startup.
+
+## Four portals
+
+SmartOPD opens on **Choose your role**. Private tracking codes, clinic QR codes, TV and notification links open the matching view directly.
+
+- **Patient** requires no login. Search or select a hospital, choose a doctor, then enter a name, a 10-digit Indian mobile number, age in years (0 to 120) and gender. Choose **Book token** for routine visits or **Book emergency token** to request priority. This demo cannot summon an ambulance. Never wait for a token during an emergency.
+- **Staff** manages walk-ins, check-ins, fees and queues at the hospital assigned by the administrator. Existing staff accounts default to City Care Polyclinic.
+- **Doctor** can consult on the assigned queue. The roster includes names, age, gender, priority and clinical documents. It omits phone numbers and private tracking codes.
+- **Administration** manages access, listings, all hospital queues, analytics and logs. **Patient records** shows current visits, attachments, fees and summaries. **Saved summaries** covers retained visits across hospitals. Only the assigned doctor writes clinical summaries. Passwords and sign-in secrets stay private.
+
+### Administration
+
+On the hosted site the first administrator uses **Verify site owner** with the owner's ChatGPT account. The local copy runs only on this computer and has a separate administrator. Use the audio or refresh control if needed. Each CAPTCHA belongs to its tab and expires after three minutes or one attempt. Refreshing a CAPTCHA replaces only that code. Administrator sessions are limited to 30 minutes. Refreshing the tab or leaving this portal requires signing in again.
+
+To upgrade an earlier local installation, stop the server first. Back up its entire private data folder and copy it into the extracted SmartOPD folder before starting. An existing staff administrator signs in under **Administration** using their previous credentials. If the earlier administrator had only a password, enter it with the email to attach. Previous administrator sessions and Google access are revoked.
+
+1. A staff member or doctor registers in their own portal with name, email and password. The account remains pending until approval.
+2. Under **Administration → Registrations**, verify each applicant's identity and email directly. Assign the correct hospital to staff or the correct doctor queue to a doctor. Choose **Approve** or **Decline**. No email is sent. Declined applicants can register again.
+3. Alternatively, use **Add member** to create and approve an account with an initial password. Share it privately. Ask the recipient to change it in **Account settings** after signing in.
+4. The approved member chooses their role, then **Already registered? Sign in**. Use **Remove** and confirm to revoke an account and its active sessions.
+5. To add a hospital, use **Hospital queues → Add doctor or hospital** and type a new hospital name with its first doctor. For an existing hospital choose its name. A listing and an account are independent. **Unlist doctor** stops new bookings while keeping current visits. Removing a login leaves the queue available for a replacement.
+6. Use **Back** to return one step. Leaving a signed-in staff, doctor or administration portal with the app’s Back button signs you out. Sign out of every team account before leaving a shared computer.
+
+## Google sign-in
+
+The configured Google Web application client supports [127.0.0.1](http://127.0.0.1:5000/) and [localhost](http://localhost:5000/) on port 5000, plus the hosted site. Use the same address in all tabs for shared sessions. Google sign-in is optional. Approved doctors and staff must sign in with email and password first. Administration always requires password and CAPTCHA. Open **Account settings**, connect the matching Google account and then use **Continue with Google** on later visits.
+
+For a different port or your own Google project, add the exact origin under **Authorized JavaScript origins** in the [Google Cloud Console](https://console.cloud.google.com/auth/clients) Web client. In the administrator account open **Registrations → Google settings**. Enter only the public client ID. Leave it empty to disable Google sign-in. Never paste a secret. The server checks the signature, issuer, audience, expiry, verified email and a one-use challenge before starting a session.
+
+Email/password accounts use the email as a login name. The app does not send verification or reset emails. The local database and hosted site have separate accounts and visits. A personal Google account only connects to the portal where you link it.
+
+## Clinic workflows
+
+Use only fictional data and trusted sample files. This is a demonstration. Never depend on a browser alert for urgent care.
+
+### Patient
+
+Choose **Join now** for the live queue, or use **Visit date** and **Preferred time slot** on the same booking form. This demo offers one-hour windows every day from 9 AM to 5 PM IST, up to 14 days ahead. Each window has one place per full consultation that fits in an hour, with a minimum of one. The server checks availability when you book. Emergency requests and reception walk-ins always join immediately.
+
+A scheduled token appears in **My tokens** and in the assigned team's **Scheduled visits**. You can cancel before the window opens to free the place. The token enters the live queue on the first update at or after the window starts. The doctor may see you later depending on the live queue. Token numbers identify a visit for a particular doctor and date, so the calling order can differ from the numbers. Daily rollover and resets preserve reservations that have yet to start.
+
+1. Book in a private browser. The **My tokens** page uses a private browser cookie to retrieve bookings and history for up to 90 days from the last booking. Save your private tracking code. Anyone with it can track, hold, acknowledge or cancel that visit. The code cannot unlock reports or history.
+2. Use **Install app** in the footer. If there is no browser prompt, use Install from your browser menu or Share → Add to Home Screen on iPhone. Launch the installed app and choose **Enable alerts**. Accept the browser permission. Use the same device and browser throughout a visit.
+3. An opt-in Web Push subscription can receive a generic token and room notification after the page closes. It is sent on booking, at three patients ahead, next in line, when called, on recalls and on service changes. The count includes a patient in consultation. Each ticket keeps its latest subscribed device. Delivery depends on browser, network, permission and OS settings. A fully stopped desktop browser may not receive it. Keep the page open for the sound and on-screen fallback. The offline screen never caches visits.
+4. Choose **Hold my spot** once to let the next two waiting patients go first. Two patients must be behind you. Priority tokens cannot be placed on hold. After a call use **I’m here** to acknowledge it.
+5. In the original booking browser, open **Reports for your doctor** on the active token. Upload up to three PDF, JPG or PNG files, 4 MB each. The booking browser, assigned doctor and administrator can download them. Files expire on reset or the next daily rollover. Documents are checked by signature and size. There is no malware scanner.
+6. Open **My tokens → Visit history** to view, download or print saved summaries. Up to 200 recent summaries per browser survive daily resets. Choose **Clear visits from this browser** to remove access without cancelling a token. Download summaries first. Clearing cookies also loses access to reports and history.
+
+### Reception
+
+- **Entrance QR** produces a printable poster for the selected consulting room. Use the hosted version for phones. A local address on your laptop points to that same laptop. **Scan token** uses the camera or a pasted tracking code. A check-in after the call also confirms arrival.
+- Open the ticket icon on a row to assign priority, correct details, record the fee or share a private tracking link. The **Emergency review** alert lists requests across rooms. Open one and choose a priority to confirm or change it. Confirmed emergencies go first, then patient emergency requests, then other priorities. Senior citizen and pregnancy priorities keep their relative order. The current consultation is never interrupted. Only team screens show the clinical priority reason. A patient sees their own request while it awaits review.
+- Select Cash, UPI or Pending and enter a whole-rupee amount. Print a receipt for a confirmed payment or a statement for Pending. This is a record only. No payment gateway is involved. WhatsApp, SMS and email buttons prepare a draft for the operator. Confirm the recipient before sending. The site does not pay for SMS or send an automatic WhatsApp message.
+- **Service queues** lists Blood Test, ECG, X-Ray and Pharmacy within the selected doctor’s queue. Call and finish each patient in order. The original token stays with them.
+- **Daily analytics** excludes demonstration visits and counts wait from queue entry to first call. The hourly chart includes visits booked today for another date. Resetting a queue clears its daily figures. **Audit log** searches recent changes by operator, queue, token or action. It displays up to 200 matching events from a bounded rolling log. It is not a regulatory audit archive.
+
+### Doctor
+
+- **Visit details** shows attachments and priority before calling. Select the 15-minute break or 20-minute delay to adjust patient estimates and the TV banner. Tap the selected control again to clear the delay. Updates reach open clients on the next refresh.
+- Each new call waits two minutes by default, recalls twice, then moves to Missed after one further interval. Set the interval to 1–30 minutes. Confirm arrival or save the summary to stop it. Pause suspends the timer. Use **Re-queue** to restore a missed token to the end. The sample consultation already on screen has no deadline until a new call or recall.
+- The desktop server checks timers every five seconds. Hosted timers advance on clinic requests. Leave the staff, doctor or display tab active for timely automatic recalls. Closing every clinic screen can defer the next check.
+- Open **Reports, prescription & routing**. Save diagnosis, medicines, dosage, notes and follow-up date before finishing. Download the PDF or print it. To send the same token onward select the destination and **Finish & route**.
+
+### Optional automatic email
+
+An email sender is not included. A dedicated free Resend account with a verified sender is needed. Do not enable paid overages. Keep credentials in local environment settings. Set RESEND_API_KEY and RESEND_FROM to the sending key and the verified address. For the hosted site use the same two names as server-side secrets, then deploy. Never put the key into frontend files or the ZIP.
+
+In the local edition, set those variables before starting the server. Email opt-in only applies to surviving Google-verified patient sessions from the previous version. New patient bookings use browser alerts or the reception sharing options. The server limits attempts to 90 per UTC day and 2,600 per calendar month. Provider limits still apply. Tests use mocked delivery endpoints and never send to patients.
+
+The first local start creates private Web Push keys in data/push.json. Keep these keys and the local reports folder private. The local server must be running to send alerts. VAPID_PRIVATE, VAPID_PUBLIC and OPD_OWNER_EMAIL are configured separately for the hosted service. If the first administrator has not been created, the hosted owner must verify their ChatGPT identity through Administration. The local edition has its own administrator.
+
+## A short demonstration
+
+- Choose **Patient**. Choose a hospital and doctor, then book with sample details. Fill in all four fields. Try a separate emergency booking and review the priority in Staff.
+- Copy the private code. Choose **Enable alerts** and allow browser notifications if wanted. Choose **Enable sound** on the token for a chime. Keep the patient tab open. The browser stores preferences and receipt keys on the current device. Anyone with the code can see that visit and cancel a waiting or skipped token.
+- Open the same address in a second tab. In **Staff portal**, choose the same doctor. Use **Finish & call next** to complete the active visit and call the first waiting patient. Use **Finish** to end the last visit. The patient tab shows the new position. Stop when your token is first on the waiting list. Look for **You’re next in line**. Call once more to see **It’s your turn** and the room number. Both notices work on the page without browser permission. Queue notifications omit patient names and clinical details. Background timers can be delayed by the device. Web Push can work when the tab is closed on supported devices.
+- Use **Walk-in** to issue a receipt at the desk. Print it or copy its code. In another browser on this computer, open **My tokens** and choose **Use tracking code**.
+- **Skip** removes a waiting or called patient from the line. **Skipped** lets you put them back at the end. **Pause** stops new bookings and new calls. **Queue display** opens a separate board showing only token numbers and doctor details.
+- In **Administration → Hospital queues**, **Settings** changes a doctor's room, consultation length and early alert threshold. **Add doctor or hospital** creates an independent queue. **Reset queue** permanently clears today's visits for that doctor after you type the queue code.
+- Click **Sign out** when done. Use the patient portal only on a private device. A role choice on its own does not end another person’s active session.
+
+The starter doctors have fictional visits on first launch. Clear them with **Reset queue** for each doctor if you want an empty demonstration. Numbering restarts at #001 if the day has no remaining reservations. The queue rolls over on the first request after midnight India time. The estimate counts a full consultation for each patient ahead, including the one currently being seen. It is approximate.
+
+## Development
+
+Open this folder in VS Code. Run the following commands in a terminal only if you want to edit or rebuild the source.
+
+```sh
+npm ci
+npm run dev
+```
+
+Save a file and refresh the browser to see changes. Stop the dev process before creating a release with `npm run build`. On Windows with PowerShell script restrictions, use `npm.cmd` in place of `npm`. Run `npm test` without installing dependencies to test the shipped backend. After editing the source, run `npm run build` before rerunning tests. Google tests use a local test key and simulated Google response. No live Google account is accessed.
+
+| File | Purpose |
+| --- | --- |
+| app/page.tsx | Navigation, requests, language, tab updates, sound and token recovery |
+| app/Patient.tsx | Dashboard, patient queue, booking and visits |
+| app/Care.tsx, app/Documents.tsx and app/Operations.tsx | Patient tools, clinical forms, PDFs, QR scanning, fees and analytics |
+| lib/delivery.ts | Encrypted Web Push and optional Resend delivery |
+| app/Access.tsx | Role picker, team access, Google account linking and doctor controls |
+| app/Directory.tsx | Patient hospital search and doctor selection |
+| app/Administration.tsx | Administrator sign-in, registrations, records and retained summaries |
+| lib/captcha.ts and lib/spoken.ts | Single-use CAPTCHA images and spoken digits |
+| app/Alerts.tsx, public/alerts.js and lib/turn.ts | Queue position detection, permission controls and notification handling |
+| app/Staff.tsx | Staff operations and waiting-room board |
+| app/controls.tsx | Forms, scheduled visits, Back navigation, dialogs and token printing |
+| app/Artwork.tsx and app/globals.css | Vector illustrations, transitions and responsive styling |
+| lib/schedule.ts | Booking horizon, time windows, capacity and date formatting in India time |
+| lib/clinic.ts | Shared queue transitions, validation, receipts, sessions and role permissions |
+| backend/sqlite.mjs and backend/schema.sql | Local SQLite storage with revision checks |
+| server.mjs | Local Node.js HTTP service, static files and update events |
+| build.mjs | Builds the browser bundle and backend/clinic.mjs from the source |
+| tests | Regression and SQLite persistence tests |
+
+## What changed from the uploaded project
+
+The React patient, doctor, staff and administration flows now share one server and one URL. The old mixed-case imports, parent project dependency, browser PIN, public patient list and separate API URL were removed. The server checks the staff password, enforces queue state and guards against duplicate bookings and simultaneous staff actions. Each receipt has its own private code. Resetting a queue invalidates old codes even when a number is reused.
+
+The desktop edition uses built-in SQLite and server-sent change events with periodic refresh. The hosted edition uses D1, R2 and five-second polling with browser tab synchronization. Both share the same React screens and queue logic. They use separate databases and passwords. The old MongoDB database was never copied or modified.
+
+## Demo boundaries
+
+- Local access is restricted to this computer. The app serves only the allowlisted web assets. Do not expose the local HTTP server to the internet.
+- The local database is in `data/clinic.sqlite`. Keep the whole data folder private and out of Git and ZIP files. A fresh extraction into a new folder creates a separate demo. There is no email or SMS password reset.
+- Passwords are salted and hashed. The demo allows up to 300 accounts in total. Team sessions last up to six hours and administrator sessions up to 30 minutes. Public queue responses exclude patient names, private codes and phone numbers. Mobile numbers are optional contact fields for staff. There are no outgoing texts, calls or paid integrations.
+- This project is for demonstration with synthetic data. A real clinic would need further access controls, monitoring, retention policies, security and privacy review, and institution-specific testing.
+- The demo supports up to 500 daily visits per doctor. Changed queue state is saved atomically per doctor. Staff must review any conflict before retrying. The website does not automatically simulate patient movement.
+- Third-party notices for the bundled packages are in licenses/ and public/. The fonts are Inter and Lora. Lucide supplies the icons.
