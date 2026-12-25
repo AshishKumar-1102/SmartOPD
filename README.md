@@ -13,6 +13,30 @@ Book a token, follow your place in line, and manage an outpatient clinic queue. 
 
 The app is prebuilt. Local queue management and email/password sign-in work offline without installing packages. Google sign-in requires internet access. On Windows, macOS or Linux, you can also start it from the extracted project folder with `node server.mjs`. Some Node releases print an experimental SQLite warning at startup.
 
+## Deploy to Cloudflare Workers
+
+Use Node.js 22.19 or newer for Wrangler. Run the following from the repository root. The desktop server remains local. Cloudflare serves `public/` and routes `POST /api/clinic` to `worker.mjs` on the same origin. Uploading only `public/` leaves the API missing and causes a 404.
+
+```sh
+npm ci
+npm run build
+npm test
+npm run test:worker
+npx wrangler login
+npm run deploy
+```
+
+- This checkout targets the existing `smartopd` Worker and its `smartopd-db` D1 database. Keep the `DB` binding and database ID in `wrangler.jsonc` to retain visits and accounts. For a **separate installation**, change the Worker name and replace the D1 entry with `{ "binding": "DB" }` before deployment. [Wrangler can provision a fresh D1 database](https://developers.cloudflare.com/workers/wrangler/configuration/#automatic-provisioning). The first API request creates the tables and starter queues.
+- For Git-based Workers Builds, use the repository root, `npm run build` as the build command and `npx wrangler deploy` as the deploy command. Include the Worker source and configuration in the connected branch. A deployment from an older static-only branch can bring back the 404.
+- For a local Cloudflare preview, use `npm run dev:worker`. It uses a separate local D1 database under `.wrangler/`. The Worker tests use temporary storage. The desktop server still uses `data/clinic.sqlite`.
+- To check the deployed service, open **Patient**. The hospital directory should load and the browser Network panel should show a 200 JSON response to `POST /api/clinic`. Opening that API address directly uses GET and returns 405.
+
+### First hosted administrator
+
+Open **Administration** and enter the site owner setup key along with your new account details and CAPTCHA. If this checkout has a private `.dev.vars` file with `OPD_SETUP_KEY`, use only the value after the equals sign. Keep that file out of Git, shared ZIPs and screenshots. Sign in separately after creating the account. The key cannot replace an existing administrator or reset a password.
+
+On a fresh installation the first administrator is locked until the owner sets the [Worker secret](https://developers.cloudflare.com/workers/configuration/secrets/) `OPD_SETUP_KEY`. Generate a private value with `node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"`, save it in a password manager and paste it at the prompt for `npx wrangler secret put OPD_SETUP_KEY`. For local preview, set `OPD_SETUP_KEY=your-private-value` in `.dev.vars`. The key must contain at least 32 characters. After setup, you can remove the Worker secret with `npx wrangler secret delete OPD_SETUP_KEY` and delete its local copy.
+
 ## Four portals
 
 SmartOPD opens on **Choose your role**. Private tracking codes, clinic QR codes, TV and notification links open the matching view directly.
@@ -24,7 +48,7 @@ SmartOPD opens on **Choose your role**. Private tracking codes, clinic QR codes,
 
 ### Administration
 
-On the hosted site the first administrator uses **Verify site owner** with the owner's ChatGPT account. The local copy runs only on this computer and has a separate administrator. Use the audio or refresh control if needed. Each CAPTCHA belongs to its tab and expires after three minutes or one attempt. Refreshing a CAPTCHA replaces only that code. Administrator sessions are limited to 30 minutes. Refreshing the tab or leaving this portal requires signing in again.
+The desktop and Cloudflare installations have separate administrators. Use the audio or refresh control if needed. Each CAPTCHA belongs to its tab and expires after three minutes or one attempt. Refreshing a CAPTCHA replaces only that code. Administrator sessions are limited to 30 minutes. Refreshing the tab or leaving this portal requires signing in again.
 
 To upgrade an earlier local installation, stop the server first. Back up its entire private data folder and copy it into the extracted SmartOPD folder before starting. An existing staff administrator signs in under **Administration** using their previous credentials. If the earlier administrator had only a password, enter it with the email to attach. Previous administrator sessions and Google access are revoked.
 
@@ -37,7 +61,7 @@ To upgrade an earlier local installation, stop the server first. Back up its ent
 
 ## Google sign-in
 
-The configured Google Web application client supports [127.0.0.1](http://127.0.0.1:5000/) and [localhost](http://localhost:5000/) on port 5000, plus the hosted site. Use the same address in all tabs for shared sessions. Google sign-in is optional. Approved doctors and staff must sign in with email and password first. Administration always requires password and CAPTCHA. Open **Account settings**, connect the matching Google account and then use **Continue with Google** on later visits.
+For Google sign-in, authorize the exact origin in your Google Web client, including the Cloudflare URL for a hosted installation. Use the same address in all tabs for shared sessions. Google sign-in is optional. Approved doctors and staff must sign in with email and password first. Administration always requires password and CAPTCHA. Open **Account settings**, connect the matching Google account and then use **Continue with Google** on later visits.
 
 For a different port or your own Google project, add the exact origin under **Authorized JavaScript origins** in the [Google Cloud Console](https://console.cloud.google.com/auth/clients) Web client. In the administrator account open **Registrations → Google settings**. Enter only the public client ID. Leave it empty to disable Google sign-in. Never paste a secret. The server checks the signature, issuer, audience, expiry, verified email and a one-use challenge before starting a session.
 
@@ -81,7 +105,7 @@ An email sender is not included. A dedicated free Resend account with a verified
 
 In the local edition, set those variables before starting the server. Email opt-in only applies to surviving Google-verified patient sessions from the previous version. New patient bookings use browser alerts or the reception sharing options. The server limits attempts to 90 per UTC day and 2,600 per calendar month. Provider limits still apply. Tests use mocked delivery endpoints and never send to patients.
 
-The first local start creates private Web Push keys in data/push.json. Keep these keys and the local reports folder private. The local server must be running to send alerts. VAPID_PRIVATE, VAPID_PUBLIC and OPD_OWNER_EMAIL are configured separately for the hosted service. If the first administrator has not been created, the hosted owner must verify their ChatGPT identity through Administration. The local edition has its own administrator.
+The first local start creates private Web Push keys in data/push.json. Keep these keys and the local reports folder private. The local server must be running to send alerts. Set VAPID_PRIVATE and VAPID_PUBLIC as Worker secrets to enable optional Web Push on the hosted service.
 
 ## A short demonstration
 
@@ -123,15 +147,17 @@ Save a file and refresh the browser to see changes. Stop the dev process before 
 | lib/schedule.ts | Booking horizon, time windows, capacity and date formatting in India time |
 | lib/clinic.ts | Shared queue transitions, validation, receipts, sessions and role permissions |
 | backend/sqlite.mjs and backend/schema.sql | Local SQLite storage with revision checks |
+| worker.mjs and wrangler.jsonc | Cloudflare Worker, API routing, assets and D1 binding |
+| backend/d1.mjs | Hosted storage, atomic revision checks and private report files |
 | server.mjs | Local Node.js HTTP service, static files and update events |
 | build.mjs | Builds the browser bundle and backend/clinic.mjs from the source |
-| tests | Regression and SQLite persistence tests |
+| tests | Clinic, desktop SQLite and Cloudflare Worker integration tests |
 
 ## What changed from the uploaded project
 
 The React patient, doctor, staff and administration flows now share one server and one URL. The old mixed-case imports, parent project dependency, browser PIN, public patient list and separate API URL were removed. The server checks the staff password, enforces queue state and guards against duplicate bookings and simultaneous staff actions. Each receipt has its own private code. Resetting a queue invalidates old codes even when a number is reused.
 
-The desktop edition uses built-in SQLite and server-sent change events with periodic refresh. The hosted edition uses D1, R2 and five-second polling with browser tab synchronization. Both share the same React screens and queue logic. They use separate databases and passwords. The old MongoDB database was never copied or modified.
+The desktop edition uses built-in SQLite and server-sent change events with periodic refresh. The hosted edition uses D1 and five-second polling with browser tab synchronization. It stores private sample reports in 1 MiB parts to fit [D1 row limits](https://developers.cloudflare.com/d1/platform/limits/). Uploads have a 128 MiB total storage budget to leave space for queue data. Both editions share the same React screens and queue logic. They use separate databases and passwords. The old MongoDB database was never copied or modified.
 
 ## Demo boundaries
 

@@ -12,6 +12,7 @@ export type Settings = {
   origin: string;
   ownerOnly?: boolean;
   isOwner?: boolean;
+  setupConfigured?: boolean;
 };
 export function subscription(value: unknown): Subscription | undefined {
   try {

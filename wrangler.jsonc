@@ -1,0 +1,18 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "smartopd",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-12-17",
+  "assets": {
+    "directory": "./public",
+    "run_worker_first": ["/api/*", "/events"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "smartopd-db",
+      "database_id": "ca2e2d71-1608-4bb1-a850-1421f9e735df"
+    }
+  ],
+  "rules": [{ "type": "Text", "globs": ["**/*.sql"], "fallthrough": true }]
+}

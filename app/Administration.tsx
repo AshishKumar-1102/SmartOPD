@@ -48,13 +48,14 @@ export function AdminAuth({
     [email, setEmail] = useState("");
   const audio = useRef<HTMLAudioElement>(null);
   const owner = data.setup && data.ownerRequired;
+  const setupBlocked = owner && !data.setupConfigured;
   const reload = () => {
     setProof(undefined);
     setError("");
     renew({ replaceChallenge: proof?.challenge });
   };
   useEffect(() => {
-    if (owner) return;
+    if (setupBlocked) return;
     let active = true;
     let timer: number;
     const started = Date.now();
@@ -77,7 +78,7 @@ export function AdminAuth({
       active = false;
       clearTimeout(timer);
     };
-  }, [owner, adminKey, attempt]);
+  }, [setupBlocked, adminKey, attempt]);
   return (
     <main className="container welcome sign-in access-layout admin-auth enter">
       <ClinicScene />
@@ -87,22 +88,11 @@ export function AdminAuth({
           Administration
         </span>
         <h1>{data.setup ? "Set up administration" : "Administrator login"}</h1>
-        {owner ? (
-          <>
-            <p>
-              Only the verified site owner can create the first administrator
-              account. Use the ChatGPT account that owns this site. After setup,
-              sign in with your administrator email, password and the six-digit
-              CAPTCHA.
-            </p>
-            <a
-              className="primary full"
-              href="/signin-with-chatgpt?return_to=%2F%23admin"
-              target="_top"
-            >
-              Verify site owner
-            </a>
-          </>
+        {setupBlocked ? (
+          <p>
+            Administrator setup is locked. The site owner must configure the
+            OPD_SETUP_KEY secret in Cloudflare before creating the first account.
+          </p>
         ) : (
           <>
             <p className={notice ? "approval-message" : "muted"} role="status">
@@ -119,15 +109,15 @@ export function AdminAuth({
               onSubmit={async (e) => {
                 e.preventDefault();
                 if (!proof || busy) return;
-                const { name, password, repeat, answer } = Object.fromEntries(
-                  new FormData(e.currentTarget),
-                );
+                const fields = new FormData(e.currentTarget);
+                const { name, password, repeat, answer } = Object.fromEntries(fields);
                 if (data.setup && password !== repeat) {
                   setError("Passwords do not match.");
                   return;
                 }
                 setError("");
                 const ok = await run(data.setup ? "setup" : "login", {
+                  setupKey: owner ? fields.get("setupKey") : undefined,
                   email: email.trim(),
                   name,
                   password,
@@ -141,6 +131,19 @@ export function AdminAuth({
                 if (!ok || data.setup) reload();
               }}
             >
+              {owner && (
+                <label>
+                  Site owner setup key
+                  <input
+                    required
+                    type="password"
+                    name="setupKey"
+                    minLength={32}
+                    autoComplete="off"
+                  />
+                  <small>Enter the OPD_SETUP_KEY secret from Cloudflare.</small>
+                </label>
+              )}
               {data.setup && (
                 <label>
                   Full name

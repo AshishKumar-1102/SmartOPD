@@ -159,6 +159,7 @@ export type Snapshot = {
   pushKey?: string;
   mailReady?: boolean;
   ownerRequired?: boolean;
+  setupConfigured?: boolean;
   doctors: Summary[];
   tickets: Ticket[];
   setup: boolean;
@@ -2002,7 +2003,7 @@ export async function handleClinic(
     const ownerRequired = !!store.config?.ownerOnly && !store.config.isOwner;
     if (ownerRequired && action === "setup")
       throw new ClinicError(
-        "Only the signed-in site owner can set up the clinic.",
+        "A valid site owner setup key is required.",
         403,
       );
     const session = await access(req, headers, store, data, local);
@@ -2042,6 +2043,7 @@ export async function handleClinic(
     const result = snapshot(queues, keys, session);
     const cfg = store.config;
     result.ownerRequired = ownerRequired && session.setup;
+    if (result.ownerRequired) result.setupConfigured = cfg?.setupConfigured;
     result.pushKey = cfg?.VAPID_PRIVATE ? cfg.VAPID_PUBLIC : undefined;
     result.mailReady = !!(cfg?.RESEND_API_KEY && cfg.RESEND_FROM);
     if (session.user?.role === "patient" && data.portal !== "display")

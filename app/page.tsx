@@ -93,15 +93,22 @@ function stored() {
     return [];
   }
 }
-async function request(data: Input): Promise<Snapshot> {
+class ClinicUnavailable extends Error {}
+async function request({ setupKey, ...data }: Input): Promise<Snapshot> {
+  const headers = new Headers({ "Content-Type": "application/json", "X-OPD": "1" });
+  if (data.action === "setup" && typeof setupKey === "string")
+    headers.set("X-OPD-Setup-Key", setupKey);
   const response = await fetch("/api/clinic", {
     method: "POST",
-    headers: { "Content-Type": "application/json", "X-OPD": "1" },
+    headers,
     body: JSON.stringify(data),
     signal: AbortSignal.timeout(12000),
     cache: "no-store",
   });
+  if (!response.headers.get("content-type")?.includes("application/json"))
+    throw new ClinicUnavailable("Clinic service unavailable. Please retry.");
   const json = (await response.json()) as Snapshot & { error?: string };
+  if (response.status >= 500) throw new ClinicUnavailable(json.error);
   if (!response.ok) throw new Error(json.error || "Please retry.");
   return json;
 }
@@ -131,8 +138,9 @@ export default function App() {
   const [mail, setMail] = useState(false);
   const [modal, setModal] = useState(""),
     [notice, setNotice] = useState(""),
-    [offline, setOffline] = useState(false),
+    [failure, setFailure] = useState<"service" | "network" | null>(null),
     [busy, setBusy] = useState(false);
+  const offline = failure !== null;
   const [hi, setHi] = useState(false),
     [picked, setPicked] = useState(""),
     [sound, setSound] = useState(false),
@@ -265,7 +273,7 @@ export default function App() {
         if (audio.current) play(audio.current);
       }
       setData(next);
-      setOffline(false);
+      setFailure(null);
     },
     [toast, remember],
   );
@@ -294,8 +302,9 @@ export default function App() {
         accept(next);
         if (manual)
           toast(load("lang") === "hi" ? "कतार अपडेट हुई" : "Queue up to date");
-      } catch {
-        if (n === generation.current) setOffline(true);
+      } catch (error) {
+        if (n === generation.current)
+          setFailure(error instanceof ClinicUnavailable ? "service" : "network");
       } finally {
         if (n === generation.current) pendingRead.current = false;
         if (manual) window.setTimeout(() => setRefreshing(false), 450);
@@ -373,7 +382,7 @@ export default function App() {
         invalidate();
         pendingRead.current = false;
         setData(undefined);
-        setOffline(false);
+        setFailure(null);
         setPicked(direct && dest === "track" ? tracking : direct ? "new" : "");
         setMail(false);
       }
@@ -733,12 +742,17 @@ export default function App() {
           </div>
         </header>
         {offline && (
-          <div className="offline row">
+          <div className="offline row" role="status">
             <WifiOff />
-            {t(
-              "Connection lost. Retrying…",
-              "कनेक्शन टूट गया। दोबारा कनेक्ट कर रहे हैं…",
-            )}
+            {failure === "service"
+              ? t(
+                  "Clinic service unavailable. Retrying…",
+                  "क्लिनिक सेवा उपलब्ध नहीं है। दोबारा कोशिश कर रहे हैं…",
+                )
+              : t(
+                  "Connection lost. Retrying…",
+                  "कनेक्शन टूट गया। दोबारा कनेक्ट कर रहे हैं…",
+                )}
             {refresh}
           </div>
         )}
