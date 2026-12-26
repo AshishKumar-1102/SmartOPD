@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID, generateKeyPairSync, sign } from "node:crypto";
 import { turn } from "../lib/turn.ts";
+import { openStore } from "../backend/sqlite.mjs";
 import { handleClinic, today, googleProof, whatsappConfig } from "../backend/clinic.mjs";
 
 // Deterministic entropy for the six test digits only. The application has no bypass.
@@ -64,6 +65,55 @@ const booking = (q, name = "Example Visitor") => ({
   phone: "9876543210",
   age: 25,
   gender: "Female",
+});
+
+test("Compact polling excludes audit history and audit pages require a scoped operator session", async t => {
+  const store = openStore(":memory:");
+  t.after(() => store.close());
+  const api = actor(store, "admin"), owner = account();
+  await api("setup", owner);
+  let q = (await api("login", owner)).doctors[0];
+  const staff = actor(store, "staff"), details = account();
+  await api("add-member", { ...details, kind: "staff", hospital: q.hospital });
+  await staff("login", details);
+  for (let i = 0; i < 3; i++) q = (await api("pause", ref(q))).doctors[0];
+  const other = (await api()).doctors.find(d => d.hospital !== q.hospital);
+  await api("pause", ref(other));
+  assert.ok((await staff("read", { compact: true })).doctors.every(d => !d.audit));
+  const first = await staff("audit", { limit: 2 });
+  const second = await staff("audit", { limit: 2, offset: 2 });
+  assert.equal(first.events.length, 2);
+  assert.equal(second.events.length, 1);
+  assert.equal(first.total, 3);
+  assert.equal((await api("audit")).total, 4);
+  const visits = await api("records", { limit: 2, hospital: q.hospital });
+  assert.equal(visits.records.length, 2);
+  assert.ok(visits.total > 2);
+  assert.doesNotMatch(JSON.stringify(visits), /subscription|whatsappOptInAt|owner/);
+  assert.equal((await api("records", { query: "' OR 1=1 --" })).records.length, 0);
+  await staff("records", {}, 403);
+  assert.equal((await staff("audit", { query: "resumed" })).total, 1);
+  await staff("audit", { limit: 101 }, 400);
+  await staff("audit", { offset: -1 }, 400);
+  await actor(store, "patient")("audit", {}, 403);
+  await staff("summary", ref(q), 403);
+  await staff("listing", ref(q), 403);
+  await staff("pause", ref(other), 403);
+});
+
+test("A day change across all queues needs no per-doctor follow-up reads", async () => {
+  const { api, rows, store } = harness();
+  const first = await api();
+  for (const row of rows.values()) {
+    if (row.id.startsWith("q:")) row.value = JSON.stringify({ ...JSON.parse(row.value), date: "2020-01-01" });
+  }
+  let reads = 0;
+  const read = store.read;
+  store.read = id => { if (id.startsWith("q:")) reads++; return read(id); };
+  const next = await api();
+  assert.equal(next.doctors.length, first.doctors.length);
+  assert.ok(next.doctors.every(d => d.date === today()));
+  assert.equal(reads, 0);
 });
 
 test("No public access to contact details, tracking keys or staff operations", async () => {

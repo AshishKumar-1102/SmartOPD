@@ -6,10 +6,10 @@ import {
   QrCode,
   FlaskConical,
 } from "lucide-react";
-import { Modal, number, type Run } from "./controls";
+import { Modal, number, type Run, LoadingRows, useSearch } from "./controls";
 import { services } from "./Care";
 import { Poster, Scanner } from "./Documents";
-import type { Summary, Visit } from "../lib/clinic";
+import type { Summary, Visit, Log } from "../lib/clinic";
 const time = (at: number) =>
   new Date(at).toLocaleString("en-IN", {
     timeZone: "Asia/Kolkata",
@@ -149,29 +149,43 @@ function Analytics({ doctors }: { doctors: Summary[] }) {
     </div>
   );
 }
-function Audit({ doctors }: { doctors: Summary[] }) {
-  const [query, set] = useState("");
-  const rows = doctors
-    .flatMap((d) => (d.audit || []).map((e) => ({ ...e, code: d.code })))
-    .reverse()
-    .sort((a, b) => b.at - a.at)
-    .filter((e) =>
-      [e.code, e.action, e.by, e.role, e.number && number(e.number)]
-        .join(" ")
-        .toLowerCase()
-        .includes(query.toLowerCase()),
-    );
+function Audit({ doctors, adminKey }: Pick<Props, "doctors" | "adminKey">) {
+  const [query, set] = useState(""), term = useSearch(query);
+  const [offset, move] = useState(0), limit = 25;
+  const [page, show] = useState<{ events: (Log & { code: string })[]; total: number }>();
+  const [failed, fail] = useState(false), [attempt, retry] = useState(0);
+  const revision = doctors.map(q => q.code + ":" + q.revision).join(",");
+  React.useEffect(() => {
+    const controller = new AbortController();
+    fail(false);
+    fetch("/api/clinic", {
+      method: "POST", cache: "no-store",
+      headers: { "Content-Type": "application/json", "X-OPD": "1" },
+      body: JSON.stringify({ action: "audit", portal: adminKey ? "admin" : "staff",
+        adminKey, query: term, offset, limit }),
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]),
+    }).then(async res => {
+      if (!res.ok) throw Error();
+      const result = await res.json();
+      if (!controller.signal.aborted) show(result);
+    }).catch(() => { if (!controller.signal.aborted) fail(true); });
+    return () => controller.abort();
+  }, [adminKey, offset, term, attempt, revision]);
+  const change = (next: number) => { show(undefined); move(next); };
   return (
     <div className="audit">
       <label>
         Search by token, queue, person or action
         <input
           value={query}
-          onChange={(e) => set(e.target.value)}
+          onChange={(e) => { set(e.target.value); if (offset) change(0); }}
+          maxLength={120}
           placeholder="e.g. skipped"
         />
       </label>
-      {rows.slice(0, 200).map((e, i) => (
+      {failed ? <button className="outline" onClick={() => retry(n => n + 1)}>Retry loading events</button>
+        : !page ? <LoadingRows label="Loading audit log" /> : <>
+      {page.events.map((e, i) => (
         <div key={i} className="row spread stack-sm">
           <div>
             <b>
@@ -185,15 +199,20 @@ function Audit({ doctors }: { doctors: Summary[] }) {
           <small>{time(e.at)} IST</small>
         </div>
       ))}
-      <p className="muted small">
-        {rows.length
-          ? Math.min(200, rows.length) + " of " + rows.length + " recent events"
-          : "No matching events"}
-      </p>
+      {!page.events.length && <div role="status" className="results-empty">
+        <b>{term ? "No matching events" : "No activity recorded yet"}</b>
+        {term && <button className="text" onClick={() => { set(""); move(0); }}>Clear search</button>}
+      </div>}
+      <div className="row spread audit-pager">
+        <button className="outline" disabled={!offset} onClick={() => change(offset - limit)}>Previous</button>
+        <span className="small" role="status">Page {1 + offset/limit} · {page.total} events</span>
+        <button className="outline" disabled={offset + limit >= page.total} onClick={() => change(offset + limit)}>Next</button>
+      </div>
+      </>}
     </div>
   );
 }
-type Props = { q: Summary; doctors: Summary[]; busy: boolean; run: Run };
+type Props = { q: Summary; doctors: Summary[]; busy: boolean; run: Run; adminKey?: string };
 function Services({ q, run, busy }: Props) {
   return (
     <div className="services">
@@ -276,7 +295,7 @@ export function Operations(props: Props) {
           {panel === "Daily analytics" ? (
             <Analytics doctors={doctors} />
           ) : panel === "Audit log" ? (
-            <Audit doctors={doctors} />
+            <Audit doctors={doctors} adminKey={props.adminKey} />
           ) : (
             <Services {...props} />
           )}

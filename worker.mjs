@@ -1,5 +1,7 @@
-import { handleClinic, whatsappConfig } from "./lib/clinic.ts";
+import { handleClinic, whatsappConfig, drainJobs } from "./lib/clinic.ts";
 import { openStore } from "./backend/d1.mjs";
+import { directoryCache } from "./backend/services.mjs";
+import { observe, withDeadline } from "./backend/telemetry.mjs";
 
 function error(status, message) {
   return Response.json(
@@ -20,8 +22,24 @@ function isOwner(request, secret) {
   );
 }
 
+function deliverySettings(env, origin) {
+  return {
+    origin,
+    VAPID_PUBLIC: env.VAPID_PUBLIC,
+    VAPID_PRIVATE: env.VAPID_PRIVATE,
+    RESEND_API_KEY: env.RESEND_API_KEY,
+    RESEND_FROM: env.RESEND_FROM,
+    whatsapp: whatsappConfig(env),
+  };
+}
+
 export default {
-  async fetch(request, env) {
+  async scheduled(_event, env) {
+    const store = await openStore(env.DB);
+    store.config = deliverySettings(env, env.OPD_ORIGIN);
+    await Promise.all([drainJobs(store), store.clean(Math.floor(Date.now()/60000) - 1)]);
+  },
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     // Older bundles open an EventSource. A 204 tells them to stop reconnecting.
     if (url.pathname === "/events" && request.method === "GET")
@@ -29,30 +47,30 @@ export default {
     if (url.pathname !== "/api/clinic") return new Response(null, { status: 404 });
     if (request.method !== "POST")
       return new Response(null, { status: 405, headers: { Allow: "POST" } });
-    const origin = request.headers.get("Origin");
-    if (origin && origin !== url.origin) return error(403, "Invalid origin.");
-
-    if (!env.DB) {
-      console.error("Missing SmartOPD D1 binding DB.");
-      return error(503, "Clinic database is not configured.");
-    }
-    try {
-      const store = await openStore(env.DB);
+    const defer = task => ctx.waitUntil(task);
+    return observe(env, defer, async signal => {
+      const origin = request.headers.get("Origin");
+      if (origin && origin !== url.origin) return error(403, "Invalid origin.");
+      if (!env.DB) return error(503, "Clinic database is not configured.");
+      const client = request.headers.get("CF-Connecting-IP") || "local";
+      if (env.API_LIMIT && !(await env.API_LIMIT.limit({ key: client })).success) {
+        const limited = error(429, "Too many requests. Please wait a minute.");
+        limited.headers.set("Retry-After", "60");
+        return limited;
+      }
+      const store = withDeadline(await openStore(env.DB), signal);
+      store.client = client;
+      store.defer = defer;
+      store.cache = directoryCache(env, defer);
       store.config = {
-        origin: url.origin,
+        ...deliverySettings(env, url.origin),
         ownerOnly: true,
         setupConfigured: env.OPD_SETUP_KEY?.length >= 32,
         isOwner: isOwner(request, env.OPD_SETUP_KEY),
-        VAPID_PUBLIC: env.VAPID_PUBLIC,
-        VAPID_PRIVATE: env.VAPID_PRIVATE,
-        RESEND_API_KEY: env.RESEND_API_KEY,
-        RESEND_FROM: env.RESEND_FROM,
-        whatsapp: whatsappConfig(env),
       };
-      return await handleClinic(request, store);
-    } catch {
-      console.error("SmartOPD could not initialize the clinic service.");
-      return error(503, "Clinic data is temporarily unavailable. Please try again.");
-    }
+      const response = await handleClinic(request, store);
+      if (env.VERSION?.id) response.headers.set("X-OPD-Version", env.VERSION.id);
+      return response;
+    });
   },
 };

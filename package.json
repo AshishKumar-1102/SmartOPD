@@ -3,20 +3,27 @@
   "version": "6.1.0",
   "private": true,
   "type": "module",
+  "imports": {
+    "#password": "./lib/password.ts"
+  },
   "engines": {
     "node": ">=22.13.0"
   },
   "scripts": {
     "start": "node server.mjs",
-    "test": "node --experimental-strip-types --test tests/clinic.test.mjs tests/sqlite.test.mjs",
+    "start:cluster": "node cluster.mjs",
+    "latency": "node scripts/latency.mjs",
+    "test": "node --experimental-strip-types --test tests/clinic.test.mjs tests/sqlite.test.mjs tests/platform.test.mjs",
+    "test:browser": "node --test tests/browser.test.mjs",
     "test:worker": "node --test tests/worker.test.mjs",
     "dev:worker": "npm run build && wrangler dev --local",
-    "deploy": "npm run build && wrangler deploy",
+    "deploy": "npm run build && node scripts/deploy.mjs",
     "build": "node build.mjs",
     "dev": "node build.mjs --watch"
   },
   "dependencies": {
     "@block65/webcrypto-web-push": "2.0.0",
+    "@phi-ag/argon2": "0.6.5",
     "@types/qrcode": "1.5.6",
     "jose": "6.3.1",
     "jsqr": "1.4.0",
@@ -27,7 +34,8 @@
     "react-dom": "19.2.6"
   },
   "devDependencies": {
-    "esbuild": "0.28.0",
+    "esbuild": "0.28.2",
+    "playwright-core": "1.66.1",
     "wrangler": "4.177.0"
   }
 }

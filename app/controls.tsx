@@ -23,6 +23,23 @@ import {
 import type { Summary, Visit } from "../lib/clinic";
 import { Portrait } from "./Artwork";
 
+export function useSearch(value: string) {
+  const [term, setTerm] = useState("");
+  useEffect(() => {
+    const timer = window.setTimeout(() => setTerm(value.trim().toLowerCase()), 250);
+    return () => window.clearTimeout(timer);
+  }, [value]);
+  return value.trim() ? term : "";
+}
+
+export function LoadingRows({ label }: { label: string }) {
+  return (
+    <div role="status" aria-label={label} aria-busy="true" className="loading-rows">
+      <span /><span /><span />
+    </div>
+  );
+}
+
 export function PasswordField({
   label,
   ...input

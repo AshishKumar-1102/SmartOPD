@@ -48,6 +48,7 @@ import { Display, Staff } from "./Staff";
 import {
   BackStep,
   Message,
+  LoadingRows,
   UrgentHelp,
   getKey,
   Modal,
@@ -96,16 +97,30 @@ function stored() {
   }
 }
 class ClinicUnavailable extends Error {}
+const queueChanges = new Set([
+  "create", "edit", "listing", "reset", "pause", "next", "finish", "skip",
+  "restore", "priority", "delay", "timer", "recall", "respond", "check-in",
+  "walk-in", "edit-token", "payment", "summary", "route", "desk-next",
+  "desk-finish", "book", "cancel", "hold", "forget",
+]);
 async function request({ setupKey, ...data }: Input): Promise<Snapshot> {
   const headers = new Headers({ "Content-Type": "application/json", "X-OPD": "1" });
+  const keyed = queueChanges.has(String(data.action));
+  if (keyed) headers.set("Idempotency-Key", getKey());
   if (data.action === "setup" && typeof setupKey === "string")
     headers.set("X-OPD-Setup-Key", setupKey);
-  const response = await fetch("/api/clinic", {
+  const send = () => fetch("/api/clinic", {
     method: "POST",
     headers,
-    body: JSON.stringify(data),
+    body: JSON.stringify({ ...data, compact: true }),
     signal: AbortSignal.timeout(12000),
     cache: "no-store",
+  });
+  const response = await send().catch(error => {
+    // Retry a broken connection once with the same key. First bookings can
+    // establish a device cookie and require explicit reconciliation.
+    if (!keyed || data.action === "book" || !(error instanceof TypeError)) throw error;
+    return send();
   });
   if (!response.headers.get("content-type")?.includes("application/json"))
     throw new ClinicUnavailable("Clinic service unavailable. Please retry.");
@@ -500,6 +515,12 @@ export default function App() {
     setNotice("");
     const target = page.current;
     const tabKey = target === "admin" ? adminKey.current : undefined;
+    const optimistic = action === "pause" || action === "listing";
+    if (data && optimistic) {
+      setData({ ...data, doctors: data.doctors.map(d => d.code === q.code
+        ? action === "pause" ? { ...d, paused: !d.paused } : { ...d, hidden: !!params.hidden }
+        : d) });
+    }
     let refresh = false;
     try {
       const next = await request({
@@ -568,6 +589,8 @@ export default function App() {
       channel.current?.postMessage("changed");
       return true;
     } catch (error) {
+      if (optimistic && target === page.current &&
+          (target !== "admin" || tabKey === adminKey.current)) setData(data);
       toast(
         error instanceof Error ? error.message : "Could not update the queue.",
       );
@@ -939,6 +962,7 @@ export default function App() {
               >
                 <Staff
                   manage
+                  adminKey={adminKey.current}
                   doctors={data.doctors}
                   key={q.code}
                   q={q}
@@ -1313,11 +1337,13 @@ export default function App() {
               )}
           </React.Fragment>
         ) : (
-          <div className="container skeleton" aria-label="Loading clinic">
-            <div />
-            <div />
-            <div />
-          </div>
+          <main className="container clinic-loading" role="status" aria-busy="true"
+            aria-label={t("Loading clinic", "क्लिनिक लोड हो रहा है")}>
+            <div className="loading-title" />
+            {directory ? <div className="directory-grid" aria-hidden="true">
+              {[1,2,3].map(i => <div className="loading-choice" key={i} />)}
+            </div> : <LoadingRows label={t("Loading records", "रिकॉर्ड लोड हो रहे हैं")} />}
+          </main>
         )}
         {notice && (
           <div className="toast" key={notice} role="status">

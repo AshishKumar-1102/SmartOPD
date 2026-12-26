@@ -4,6 +4,7 @@ import {
 } from "@block65/webcrypto-web-push";
 import type { Queue, Visit, Store } from "./clinic";
 import { waitingTurn } from "./turn.ts";
+import { providerFetch } from "../backend/services.mjs";
 export type Subscription = PushSubscription;
 export type Settings = {
   VAPID_PUBLIC?: string;
@@ -160,7 +161,7 @@ async function sendWhatsApp(
   if (!/^[6-9]\d{9}$/.test(visit.phone)) return;
   const day = new Date().toISOString().slice(0, 10);
   if (!(await reserve(store, "whatsapp:" + day, cfg.limit))) return;
-  const response = await fetch(
+  const response = await providerFetch("whatsapp",
     "https://api.twilio.com/2010-04-01/Accounts/" + cfg.account + "/Messages.json",
     {
       method: "POST",
@@ -223,7 +224,7 @@ export async function deliver(
             sub,
             vapid,
           );
-          const response = await fetch(sub.endpoint, {
+          const response = await providerFetch("push", sub.endpoint, {
             ...payload,
             // Reject 3xx through response.ok without forwarding credentials.
             redirect: "manual",
@@ -242,7 +243,7 @@ export async function deliver(
       work.push(
         (async () => {
           if (!(await reserveEmail(store))) throw Error("Email cap reached");
-          const res = await fetch("https://api.resend.com/emails", {
+          const res = await providerFetch("email", "https://api.resend.com/emails", {
             method: "POST",
             redirect: "manual",
             signal: AbortSignal.timeout(4500),
@@ -277,5 +278,41 @@ export async function deliver(
   }
   const results = await Promise.allSettled(work);
   if (results.some((r) => r.status === "rejected"))
-    console.warn("A clinic notification could not be delivered.");
+    console.warn('{"event":"delivery_failed"}');
+}
+
+export function deliveryJob(id: string, rev: number, queue: Queue, events: ReturnType<typeof deliveryEvents>, origin?: string) {
+  return JSON.stringify({
+    id, rev, origin, round: queue.round,
+    events: events.map(({ visit, ...event }) => ({ ...event, key: visit.key })),
+  });
+}
+
+export async function drainJobs(store: Store) {
+  if (!store.pendingJobs || !store.claimJobs || !store.readMany) return;
+  const pending = await store.pendingJobs();
+  if (!pending.length) return;
+  const jobs = pending
+    .filter(job => Date.now() - job.created < 60000)
+    .map(job => ({ ...JSON.parse(job.payload), jobId: job.id }));
+  const rows = jobs.length ? await store.readMany([...new Set<string>(jobs.map(job => job.id))]) : [];
+  const queues = new Map(rows.map(row => [row.id, JSON.parse(row.value) as Queue]));
+  const claimed = new Set(await store.claimJobs(pending.map(job => job.id)));
+  await Promise.all(jobs.map(async job => {
+    if (!claimed.has(job.jobId)) return;
+    const q = queues.get(job.id);
+    if (!q || q.round !== job.round) return;
+    const current = positions(q);
+    const visits = new Map([...q.visits, ...(q.reservations || [])].map(v => [v.key, v]));
+    const events: ReturnType<typeof deliveryEvents> = [];
+    for (const event of job.events) {
+      const visit = visits.get(event.key);
+      if (!visit || ["cancelled", "completed", "skipped"].includes(visit.status)) continue;
+      if (event.kind !== "booked" && current.get(event.key) !== event.kind) continue;
+      if (event.twoAhead && current.get(event.key) !== "two") continue;
+      events.push({ ...event, visit });
+    }
+    const config = store.config && { ...store.config, origin: job.origin || store.config.origin };
+    await deliver({ ...store, config }, q, job.rev, events);
+  }));
 }

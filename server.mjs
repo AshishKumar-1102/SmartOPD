@@ -1,14 +1,21 @@
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { mkdirSync, readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { resolve, sep } from "node:path";
+import { brotliCompress, constants } from "node:zlib";
+import { promisify } from "node:util";
 import { generateKeyPairSync } from "node:crypto";
 import { writeFileSync, existsSync } from "node:fs";
-import { readFile, writeFile, rm } from "node:fs/promises";
-import { handleClinic, tick, whatsappConfig } from "./backend/clinic.mjs";
+import { readFile, writeFile, rm, stat } from "node:fs/promises";
+import { handleClinic, tick, whatsappConfig, drainJobs } from "./backend/clinic.mjs";
 import { openStore } from "./backend/sqlite.mjs";
+import { dailyBackup } from "./backend/backups.mjs";
+import { directoryCache } from "./backend/services.mjs";
+import { observe, withDeadline } from "./backend/telemetry.mjs";
 
 const port = Number(process.env.PORT || 5000);
+const main = !process.env.OPD_SLOT || process.env.OPD_SLOT === "0";
 const clients = new Set();
 const broadcast = () => {
   for (const client of clients) client.write("data: changed\n\n");
@@ -16,11 +23,17 @@ const broadcast = () => {
 const heartbeat = setInterval(() => {
   for (const client of clients) client.write(": keep-alive\n\n");
 }, 25000);
-const folder = new URL("./data/", import.meta.url);
+const folder = process.env.OPD_DATA_DIR
+  ? pathToFileURL(resolve(process.env.OPD_DATA_DIR) + sep)
+  : new URL("./data/", import.meta.url);
 mkdirSync(folder, { recursive: true, mode: 0o700 });
+const existingDatabase = existsSync(new URL("clinic.sqlite", folder));
 const store = openStore(
   fileURLToPath(new URL("clinic.sqlite", folder)),
-  broadcast,
+  () => {
+    broadcast();
+    if (process.connected) process.send("changed");
+  },
 );
 const keyfile = new URL("push.json", folder);
 if (!existsSync(keyfile)) {
@@ -48,6 +61,19 @@ store.config = {
   RESEND_FROM: process.env.RESEND_FROM,
   whatsapp: whatsappConfig(process.env),
 };
+store.client = "loopback";
+store.defer = task => void task.catch(() => console.error('{"event":"task_failed"}'));
+store.cache = directoryCache(process.env, store.defer);
+async function maintenance() {
+  await store.clean(Math.floor(Date.now()/60000) - 1);
+  if (await dailyBackup(store, fileURLToPath(folder)))
+    console.log('{"event":"backup_complete"}');
+}
+const maintain = () => maintenance().catch(() => console.error('{"event":"backup_failed"}'));
+const backupTimer = main && setInterval(maintain, 3600000);
+// Give a new installation time to create its first accounts and bookings.
+const firstBackup = main && !existingDatabase && setTimeout(maintain, 60000);
+const jobTimer = main && setInterval(() => store.defer(drainJobs(store)), 10000);
 const reports = new URL("reports/", folder);
 mkdirSync(reports, { recursive: true, mode: 0o700 });
 const pathFor = (id) => {
@@ -72,8 +98,8 @@ store.files = {
     for (const id of ids) await this.remove(id);
   },
 };
-const checkCalls = setInterval(
-  () => tick(store).catch(() => console.warn("Could not check recall timers.")),
+const checkCalls = main && setInterval(
+  () => tick(store).catch(() => console.warn('{"event":"timer_failed"}')),
   5000,
 );
 const assets = new Map([
@@ -95,7 +121,16 @@ const assets = new Map([
   ["/inter-license.txt", "text/plain"],
   ["/lucide-license.txt", "text/plain"],
 ]);
-const server = createServer(async (req, res) => {
+const compress = promisify(brotliCompress);
+const compressed = new Map();
+function acceptsBrotli(header = "") {
+  return header.split(",").some(item => {
+    const [name, quality] = item.trim().toLowerCase().split(/\s*;\s*q\s*=\s*/);
+    return name === "br" && (quality === undefined || Number(quality) > 0);
+  });
+}
+let minute = 0, hits = 0;
+const server = createServer({ requestTimeout: 30000, headersTimeout: 10000 }, async (req, res) => {
   const host = req.headers.host;
   if (
     !["127.0.0.1:" + port, "localhost:" + port].includes(host) ||
@@ -148,7 +183,13 @@ const server = createServer(async (req, res) => {
         body: Buffer.concat(chunks),
         headers: req.headers,
       });
-      const response = await handleClinic(request, store, true);
+      const response = await observe(process.env, store.defer, signal => {
+        const window = Math.floor(Date.now()/60000);
+        if (minute !== window) { hits = 0; minute = window; }
+        if (++hits > 600) return Response.json({ error: "Please wait a minute." },
+          { status: 429, headers: { "Retry-After": "60" } });
+        return handleClinic(request, withDeadline(store, signal), true);
+      });
       res.writeHead(response.status, Object.fromEntries(response.headers));
       res.end(Buffer.from(await response.arrayBuffer()));
       return;
@@ -163,19 +204,40 @@ const server = createServer(async (req, res) => {
       res.on("close", () => clients.delete(res));
       return;
     }
+    const chunk = /^\/chunks\/[\w-]+-[A-Z0-9]{8}\.js$/.test(url.pathname);
     if (
       (req.method === "GET" || req.method === "HEAD") &&
-      assets.has(url.pathname)
+      (chunk || assets.has(url.pathname))
     ) {
       const name = url.pathname === "/" ? "/index.html" : url.pathname;
-      const data = readFileSync(new URL("./public" + name, import.meta.url));
-      res.writeHead(200, { "Content-Type": assets.get(name) });
-      res.end(data);
+      const path = new URL("./public" + name, import.meta.url);
+      const type = chunk ? "text/javascript; charset=utf-8" : assets.get(name);
+      const info = await stat(path);
+      const tag = 'W/"' + info.size + "-" + info.mtimeMs + '"';
+      res.setHeader("Cache-Control", chunk ? "public, max-age=31536000, immutable" : "no-cache");
+      res.setHeader("ETag", tag);
+      res.setHeader("Vary", "Accept-Encoding");
+      if (req.headers["if-none-match"] === tag) return res.writeHead(304).end();
+      let data;
+      if (info.size >= 512 && /^(text\/|image\/svg|application\/manifest)/.test(type) &&
+          acceptsBrotli(req.headers["accept-encoding"])) {
+        res.setHeader("Content-Encoding", "br");
+        if (compressed.get(name)?.tag !== tag) {
+          const body = readFile(path).then(bytes => compress(bytes, {
+            params: { [constants.BROTLI_PARAM_QUALITY]: 5 },
+          }));
+          compressed.set(name, { tag, body });
+          body.catch(() => compressed.delete(name));
+        }
+        data = await compressed.get(name).body;
+      } else data = await readFile(path);
+      res.writeHead(200, { "Content-Type": type, "Content-Length": data.length });
+      res.end(req.method === "HEAD" ? undefined : data);
       return;
     }
     res.writeHead(404).end();
-  } catch {
-    if (!res.headersSent) res.writeHead(500);
+  } catch (error) {
+    if (!res.headersSent) res.writeHead(error.code === "ENOENT" ? 404 : 500);
     res.end();
   }
 });
@@ -190,6 +252,7 @@ server.once("error", (error) => {
   process.exit(1);
 });
 server.listen(port, "127.0.0.1", () => {
+  if (main && existingDatabase) void maintain();
   const address = "http://127.0.0.1:" + port + "/";
   console.log("SmartOPD is ready at " + address + "\nPress Ctrl+C to stop.");
   if (process.platform === "win32" && process.argv.includes("--open")) {
@@ -206,11 +269,19 @@ server.listen(port, "127.0.0.1", () => {
 function stop() {
   clearInterval(heartbeat);
   clearInterval(checkCalls);
+  clearInterval(backupTimer);
+  clearTimeout(firstBackup);
+  clearInterval(jobTimer);
   for (const client of clients) client.end();
   server.close(() => {
     store.close();
     process.exit(0);
   });
 }
+process.on("message", message => {
+  if (message === "changed") broadcast();
+  if (message === "stop") stop();
+});
 process.once("SIGINT", stop);
 process.once("SIGTERM", stop);
+if (process.connected) process.once("disconnect", stop);

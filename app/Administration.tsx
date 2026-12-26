@@ -1,5 +1,5 @@
 import { ClinicScene } from "./Artwork";
-import { PasswordField, useBackStep } from "./controls";
+import { PasswordField, useBackStep, useSearch, LoadingRows } from "./controls";
 import React, { useState, useEffect, useRef } from "react";
 import {
   ShieldCheck,
@@ -15,7 +15,7 @@ import { Team } from "./Access";
 import { Files, History, Markers } from "./Care";
 import { Documents, summaryPage, feePage } from "./Documents";
 import { Modal, number, type Run } from "./controls";
-import type { Snapshot, Note } from "../lib/clinic";
+import type { Snapshot, Note, Visit } from "../lib/clinic";
 
 type Props = { data: Snapshot; run: Run; busy: boolean };
 type Proof = {
@@ -24,13 +24,13 @@ type Proof = {
   audio: string;
   expiresIn: number;
 };
-async function api<T>(payload: Record<string, unknown>) {
+async function api<T>(payload: Record<string, unknown>, signal?: AbortSignal) {
   const res = await fetch("/api/clinic", {
     method: "POST",
     headers: { "content-type": "application/json", "x-opd": "1" },
     body: JSON.stringify({ portal: "admin", ...payload }),
     cache: "no-store",
-    signal: AbortSignal.timeout(12000),
+    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(12000)]) : AbortSignal.timeout(12000),
   });
   if (!res.ok) throw Error("Request failed");
   return res.json() as Promise<T>;
@@ -199,6 +199,7 @@ export function AdminAuth({
                   {proof ? (
                     <img
                       key={proof.challenge}
+                      width="238" height="64" decoding="async"
                       src={proof.image}
                       alt="Six CAPTCHA digits. Use the audio button to listen."
                     />
@@ -313,7 +314,8 @@ function Archive({ adminKey }: { adminKey: string }) {
         </button>
       ) : archive ? (
         <>
-          <History notes={archive.notes} />
+          {archive.notes.length ? <History notes={archive.notes} /> :
+            <p className="results-empty" role="status">No saved summaries yet. Completed visit notes will appear here.</p>}
           <div className="row spread">
             <button
               className="outline"
@@ -333,7 +335,7 @@ function Archive({ adminKey }: { adminKey: string }) {
           </div>
         </>
       ) : (
-        <p>Loading records…</p>
+        <LoadingRows label="Loading records" />
       )}
     </section>
   );
@@ -342,19 +344,29 @@ function Records({ data, adminKey }: { data: Snapshot; adminKey: string }) {
   const [search, filter] = useState(""),
     [hospital, choose] = useState(""),
     [selected, select] = useState(""),
-    [limit, more] = useState(30);
-  const all = data.doctors
-    .flatMap((q) => (q.visits || []).map((v) => ({ q, v })))
-    .sort((a, b) => b.v.time - a.v.time);
-  const rows = all.filter(
-    ({ q, v }) =>
-      (!hospital || q.hospital === hospital) &&
-      [v.phone, v.name, q.doctor, q.specialty, number(v.number), v.status]
-        .join(" ")
-        .toLowerCase()
-        .includes(search.trim().toLowerCase()),
-  );
-  const record = all.find(({ v }) => v.key === selected);
+    [offset, move] = useState(0);
+  type Page = { total: number; records: { code: string; v: Visit }[] };
+  const [page, show] = useState<Page>(), [failed, fail] = useState(false), [attempt, retry] = useState(0);
+  const term = useSearch(search), limit = 30;
+  const revision = data.doctors.map(d => d.code + ":" + d.revision).join(",");
+  useEffect(() => {
+    const controller = new AbortController();
+    fail(false);
+    api<Page>({ action: "records", hospital, query: term, offset, limit, adminKey }, controller.signal)
+      .then(result => {
+        if (controller.signal.aborted) return;
+        if (offset && !result.records.length) move(0);
+        else show(result);
+      })
+      .catch(() => { if (!controller.signal.aborted) { fail(true); show(undefined); } });
+    return () => controller.abort();
+  }, [revision, hospital, term, offset, adminKey, attempt]);
+  const rows = (page?.records || []).flatMap(({ code, v }) => {
+    const q = data.doctors.find(d => d.code === code);
+    return q ? [{ q, v }] : [];
+  });
+  const record = rows.find(({ v }) => v.key === selected);
+  const change = (n: number) => { show(undefined); move(n); };
   return (
     <section className="card admin-section">
       <h2>Today’s patient records</h2>
@@ -363,10 +375,11 @@ function Records({ data, adminKey }: { data: Snapshot; adminKey: string }) {
           <Search size={18} />
           <input
             aria-label="Search visits"
+            maxLength={120}
             placeholder="Name, phone, doctor or token"
             value={search}
             onChange={(e) => {
-              more(30);
+              if (offset) change(0);
               filter(e.target.value);
             }}
           />
@@ -375,7 +388,7 @@ function Records({ data, adminKey }: { data: Snapshot; adminKey: string }) {
           aria-label="Filter hospital"
           value={hospital}
           onChange={(e) => {
-            more(30);
+            if (offset) change(0);
             choose(e.target.value);
           }}
         >
@@ -385,8 +398,15 @@ function Records({ data, adminKey }: { data: Snapshot; adminKey: string }) {
           ))}
         </select>
       </div>
-      <p className="muted">{rows.length} visits</p>
-      {rows.slice(0, limit).map(({ q, v }) => (
+      {failed ? <button className="outline" onClick={() => retry(n => n+1)}>Retry loading visits</button>
+        : !page ? <LoadingRows label="Loading visits" />
+        : <p role="status" className="muted">{page.total} visits</p>}
+      {page && !rows.length && <div className="results-empty" role="status">
+        <b>{term || hospital ? "No matching visits" : "No visits recorded today"}</b>
+        {term || hospital ? <button className="text" onClick={() => { filter(""); choose(""); }}>Clear filters</button>
+          : <p>Patient records appear here after a booking or walk-in.</p>}
+      </div>}
+      {rows.map(({ q, v }) => (
         <div className="record-row" key={v.key}>
           <b>{number(v.number)}</b>
           <div className="wrap">
@@ -404,10 +424,12 @@ function Records({ data, adminKey }: { data: Snapshot; adminKey: string }) {
           </button>
         </div>
       ))}
-      {rows.length > limit && (
-        <button className="outline" onClick={() => more((n) => n + 30)}>
-          Show more
-        </button>
+      {page && page.total > limit && (
+        <div className="row spread audit-pager">
+          <button className="outline" disabled={!offset} onClick={() => change(offset - limit)}>Previous</button>
+          <span>Page {1 + offset / limit} of {Math.ceil(page.total / limit)}</span>
+          <button className="outline" disabled={offset + limit >= page.total} onClick={() => change(offset + limit)}>Next</button>
+        </div>
       )}
       {!!data.patients?.length && (
         <details className="old-patients">

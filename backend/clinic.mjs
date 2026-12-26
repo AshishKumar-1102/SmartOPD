@@ -141,6 +141,39 @@ async function verify(store, adminKey, challenge, answer) {
   });
 }
 
+// lib/password-node.ts
+import { Worker } from "node:worker_threads";
+import { timingSafeEqual } from "node:crypto";
+var worker;
+var pending = /* @__PURE__ */ new Map();
+function submit(password, encoded) {
+  if (pending.size >= 24) throw new Error("Password service busy");
+  if (!worker) {
+    const thread2 = new Worker(new URL("./password.mjs", import.meta.url));
+    worker = thread2;
+    thread2.on("message", ({ id: id2, result }) => {
+      pending.get(id2)?.(result);
+      pending.delete(id2);
+      if (!pending.size) thread2.unref();
+    });
+    thread2.on("error", () => console.error('{"event":"password_worker_error"}'));
+    thread2.on("exit", () => {
+      worker = void 0;
+      for (const finish of pending.values()) finish();
+      pending.clear();
+    });
+  }
+  const id = crypto.randomUUID();
+  const thread = worker;
+  return new Promise((resolve, reject) => {
+    pending.set(id, (result) => result === void 0 ? reject(new Error("Password service unavailable")) : resolve(result));
+    thread.ref();
+    thread.postMessage({ id, password, encoded });
+  });
+}
+var passwordHash = (password) => submit(password);
+var verifyHash = (encoded, password) => submit(password, encoded);
+
 // node_modules/uint8array-extras/index.js
 var objectToString = Object.prototype.toString;
 var uint8ArrayStringified = "[object Uint8Array]";
@@ -452,6 +485,39 @@ function waitingTurn(index, serving) {
   return null;
 }
 
+// backend/services.mjs
+var breakers = /* @__PURE__ */ new Map();
+async function protectedCall(service, run) {
+  let state = breakers.get(service);
+  if (!state) {
+    state = { failures: 0, until: 0, probing: false };
+    breakers.set(service, state);
+  }
+  if (state.until > Date.now() || state.probing) throw Error("Circuit open");
+  if (state.until) state.probing = true;
+  try {
+    const result = await run();
+    state.failures = state.until = 0;
+    return result;
+  } catch (error) {
+    if (++state.failures >= 3) {
+      state.until = Date.now() + 3e4;
+      console.warn(JSON.stringify({ event: "circuit_open", service }));
+    }
+    throw error;
+  } finally {
+    state.probing = false;
+  }
+}
+function providerFetch(service, url, init) {
+  return protectedCall(service, async () => {
+    const response = await fetch(url, init);
+    if (response.status === 429 || response.status >= 500)
+      throw Error("Provider unavailable");
+    return response;
+  });
+}
+
 // lib/delivery.ts
 function whatsappConfig(env) {
   const {
@@ -537,7 +603,8 @@ async function sendWhatsApp(store, cfg, visit) {
   if (!/^[6-9]\d{9}$/.test(visit.phone)) return;
   const day = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
   if (!await reserve(store, "whatsapp:" + day, cfg.limit)) return;
-  const response = await fetch(
+  const response = await providerFetch(
+    "whatsapp",
     "https://api.twilio.com/2010-04-01/Accounts/" + cfg.account + "/Messages.json",
     {
       method: "POST",
@@ -588,7 +655,7 @@ async function deliver(store, after, rev, events) {
             sub,
             vapid
           );
-          const response = await fetch(sub.endpoint, {
+          const response = await providerFetch("push", sub.endpoint, {
             ...payload,
             // Reject 3xx through response.ok without forwarding credentials.
             redirect: "manual",
@@ -602,7 +669,7 @@ async function deliver(store, after, rev, events) {
       work.push(
         (async () => {
           if (!await reserveEmail(store)) throw Error("Email cap reached");
-          const res = await fetch("https://api.resend.com/emails", {
+          const res = await providerFetch("email", "https://api.resend.com/emails", {
             method: "POST",
             redirect: "manual",
             signal: AbortSignal.timeout(4500),
@@ -625,7 +692,42 @@ async function deliver(store, after, rev, events) {
   }
   const results = await Promise.allSettled(work);
   if (results.some((r) => r.status === "rejected"))
-    console.warn("A clinic notification could not be delivered.");
+    console.warn('{"event":"delivery_failed"}');
+}
+function deliveryJob(id, rev, queue, events, origin) {
+  return JSON.stringify({
+    id,
+    rev,
+    origin,
+    round: queue.round,
+    events: events.map(({ visit, ...event }) => ({ ...event, key: visit.key }))
+  });
+}
+async function drainJobs(store) {
+  if (!store.pendingJobs || !store.claimJobs || !store.readMany) return;
+  const pending2 = await store.pendingJobs();
+  if (!pending2.length) return;
+  const jobs = pending2.filter((job) => Date.now() - job.created < 6e4).map((job) => ({ ...JSON.parse(job.payload), jobId: job.id }));
+  const rows = jobs.length ? await store.readMany([...new Set(jobs.map((job) => job.id))]) : [];
+  const queues = new Map(rows.map((row) => [row.id, JSON.parse(row.value)]));
+  const claimed = new Set(await store.claimJobs(pending2.map((job) => job.id)));
+  await Promise.all(jobs.map(async (job) => {
+    if (!claimed.has(job.jobId)) return;
+    const q = queues.get(job.id);
+    if (!q || q.round !== job.round) return;
+    const current = positions(q);
+    const visits = new Map([...q.visits, ...q.reservations || []].map((v) => [v.key, v]));
+    const events = [];
+    for (const event of job.events) {
+      const visit = visits.get(event.key);
+      if (!visit || ["cancelled", "completed", "skipped"].includes(visit.status)) continue;
+      if (event.kind !== "booked" && current.get(event.key) !== event.kind) continue;
+      if (event.twoAhead && current.get(event.key) !== "two") continue;
+      events.push({ ...event, visit });
+    }
+    const config = store.config && { ...store.config, origin: job.origin || store.config.origin };
+    await deliver({ ...store, config }, q, job.rev, events);
+  }));
 }
 
 // node_modules/jose/dist/webapi/lib/buffer_utils.js
@@ -1221,14 +1323,14 @@ function isUsableJWK(jwk, entry, alg, kid) {
 async function importWithAlgCache(cache2, jwk, entry) {
   const cached = cache2.get(jwk) || cache2.set(jwk, {}).get(jwk), { alg } = entry;
   if (cached[alg] === void 0) {
-    const pending = jwkToKey(entry, jwk, true).then((key) => {
+    const pending2 = jwkToKey(entry, jwk, true).then((key) => {
       if (key.type !== "public")
         throw new JWKSInvalid("JSON Web Key Set members must be public keys");
       return cached[alg] = key, key;
     }).catch((error) => {
-      throw cached[alg] === pending && delete cached[alg], error;
+      throw cached[alg] === pending2 && delete cached[alg], error;
     });
-    cached[alg] = pending;
+    cached[alg] = pending2;
   }
   return cached[alg];
 }
@@ -1459,15 +1561,15 @@ function start(doctor) {
 }
 function seed(doctor) {
   const q = start(doctor);
-  const [serving, pending] = doctor.portrait === 1 ? [24, 4] : doctor.portrait === 2 ? [12, 2] : [7, 1];
-  for (let number = 1; number <= serving + pending; number++) {
+  const [serving, pending2] = doctor.portrait === 1 ? [24, 4] : doctor.portrait === 2 ? [12, 2] : [7, 1];
+  for (let number = 1; number <= serving + pending2; number++) {
     q.visits.push({
       number,
       name: "Demo patient " + number,
       phone: "",
       sample: true,
       key: secret(),
-      time: Date.now() - (serving + pending - number) * 6e4,
+      time: Date.now() - (serving + pending2 - number) * 6e4,
       status: number < serving ? "completed" : number === serving ? "called" : "waiting",
       source: number % 2 ? "online" : "walk-in"
     });
@@ -1505,7 +1607,7 @@ function queueId(code) {
     );
   return "q:" + s;
 }
-async function change2(store, id, update) {
+async function change2(store, id, update, receipt) {
   for (let n = 0; n < 24; n++) {
     const row = await store.read(id);
     if (!row) throw new ClinicError("Doctor not found.", 404);
@@ -1519,31 +1621,36 @@ async function change2(store, id, update) {
       continue;
     }
     const before = JSON.parse(row.value);
+    if (receipt && repeated(q, receipt)) return false;
     releaseDue(q);
     update(q, row.revision);
-    if (JSON.stringify(before) === JSON.stringify(q)) return;
-    if (await commitQueue(store, row, before, q)) return;
+    if (JSON.stringify(q) === row.value) return false;
+    if (receipt) q.requests = [...(q.requests || []).slice(-127), receipt];
+    if (await commitQueue(store, row, before, q)) return true;
   }
   throw new ClinicError("The queue is busy. Refresh and try again.", 409);
 }
 async function readQueues(store) {
   let rows = (await store.list()).filter((r) => r.id.startsWith("q:"));
-  if (!initial.every((d) => rows.some((r) => r.id === "q:" + d.code))) {
-    for (const d of initial)
-      if (!rows.some((r) => r.id === "q:" + d.code))
-        await store.commit("q:" + d.code, 0, JSON.stringify(seed(d)));
+  const present = new Set(rows.map((r) => r.id));
+  const missing = initial.filter((d) => !present.has("q:" + d.code));
+  if (missing.length) {
+    const seeds = missing.map((d) => ({ id: "q:" + d.code, value: JSON.stringify(seed(d)) }));
+    if (store.seedMany) await store.seedMany(seeds);
+    else for (const row of seeds) await store.commit(row.id, 0, row.value);
     rows = (await store.list()).filter((r) => r.id.startsWith("q:"));
   }
+  let conflict = false;
   for (const row of rows) {
     const q = JSON.parse(row.value);
-    if (q.date !== today()) {
-      await commitQueue(store, row, q, rollover(q));
-      Object.assign(row, await store.read(row.id));
-    } else if (releaseDue(q) || expire(q)) {
-      await commitQueue(store, row, JSON.parse(row.value), q);
-      Object.assign(row, await store.read(row.id));
-    }
+    const next = q.date !== today() ? rollover(q) : releaseDue(q) || expire(q) ? q : void 0;
+    if (!next) continue;
+    if (await commitQueue(store, row, JSON.parse(row.value), next)) {
+      row.value = JSON.stringify(next);
+      row.revision++;
+    } else conflict = true;
   }
+  if (conflict) rows = (await store.list()).filter((r) => r.id.startsWith("q:"));
   return rows.sort((a, b) => a.id.localeCompare(b.id));
 }
 var bytes = (s) => new TextEncoder().encode(s);
@@ -1551,7 +1658,7 @@ var hex = (buffer) => Array.from(
   new Uint8Array(buffer),
   (b) => b.toString(16).padStart(2, "0")
 ).join("");
-async function passwordHash(password, salt) {
+async function legacyHash(password, salt) {
   const key = await crypto.subtle.importKey(
     "raw",
     bytes(password),
@@ -1572,8 +1679,34 @@ async function passwordHash(password, salt) {
     )
   );
 }
+async function matchesPassword(account, password) {
+  if (!account?.password) {
+    await passwordHash(password);
+    return false;
+  }
+  if (account.password.startsWith("$argon2id$"))
+    return verifyHash(account.password, password);
+  if (!account.salt || !/^[0-9a-f]{64}$/.test(account.password)) return false;
+  const attempt = await legacyHash(password, account.salt);
+  return timingSafeEqual(bytes(attempt), bytes(account.password));
+}
 async function digest(text) {
   return hex(await crypto.subtle.digest("SHA-256", bytes(text)));
+}
+async function receiptFor(req, user, raw, file) {
+  const key = req.headers.get("Idempotency-Key");
+  if (key === null) return;
+  if (!/^[a-zA-Z0-9_-]{16,100}$/.test(key))
+    throw new ClinicError("Invalid idempotency key.");
+  const fileHash = file ? hex(await crypto.subtle.digest("SHA-256", file)) : "";
+  const actor = user?.id.startsWith("device-") ? "guest" : user?.id || "guest";
+  return { key: await digest(actor + ":" + key), fingerprint: await digest(raw + ":" + fileHash) };
+}
+function repeated(queue, receipt) {
+  const previous = queue.requests?.find((r) => r.key === receipt.key);
+  if (previous && previous.fingerprint !== receipt.fingerprint)
+    throw new ClinicError("This request key was already used for a different operation.", 409);
+  return !!previous;
 }
 var SESSION_SECONDS = 6 * 3600;
 var DEFAULT_CLIENT = "578421588599-e55akiabu6e2m2rt6iskoc1u651244ed.apps.googleusercontent.com";
@@ -1629,7 +1762,6 @@ function makeAccount(role, email, name) {
     email,
     name,
     id: secret(),
-    salt: secret(),
     password: "",
     failures: 0,
     lockedUntil: 0,
@@ -1686,7 +1818,7 @@ async function access(req, headers, store, data, local) {
   const readCookie = (name) => req.headers.get("cookie")?.split(";").map((x) => x.trim()).find((x) => x.startsWith(name + "="))?.slice(name.length + 1) || "";
   const setCookie = (name, raw, seconds) => headers.set(
     "Set-Cookie",
-    name + "=" + raw + "; Max-Age=" + seconds + "; Path=/; HttpOnly; SameSite=Strict" + (local ? "" : "; Secure")
+    name + "=" + raw + "; Max-Age=" + seconds + "; Path=/; HttpOnly; SameSite=Strict" + (local && new URL(req.url).protocol === "http:" && ["127.0.0.1", "localhost"].includes(new URL(req.url).hostname) ? "" : "; Secure")
   );
   const session = data.portal === "display" ? "" : readCookie(cookieName);
   if (action === "setup" && role !== "admin")
@@ -1819,10 +1951,7 @@ async function access(req, headers, store, data, local) {
             member = makeAccount(data.kind, email, clean(data.name));
             if (!new RegExp("\\p{L}", "u").test(member.name))
               throw new ClinicError("Enter a valid name.");
-            member.password = await passwordHash(
-              passwordOf(data.password),
-              member.salt
-            );
+            member.password = await passwordHash(passwordOf(data.password));
             dir.accounts.push(member);
           } else {
             member = dir.accounts.find((u) => u.id === data.member);
@@ -1848,13 +1977,10 @@ async function access(req, headers, store, data, local) {
         }
       } else if (action === "password") {
         if (!user) throw new ClinicError("Sign in first.", 401);
-        if (user.password && await passwordHash(passwordOf(data.current), user.salt) !== user.password)
+        if (user.password && !await matchesPassword(user, passwordOf(data.current)))
           throw new ClinicError("Check the current password.", 401);
-        user.salt = secret();
-        user.password = await passwordHash(
-          passwordOf(data.password),
-          user.salt
-        );
+        delete user.salt;
+        user.password = await passwordHash(passwordOf(data.password));
         user.sessions = [];
         login = user;
       } else {
@@ -1887,7 +2013,7 @@ async function access(req, headers, store, data, local) {
               );
             applicant.pending = true;
           }
-          applicant.password = await passwordHash(password, applicant.salt);
+          applicant.password = await passwordHash(password);
           dir.accounts.push(applicant);
           if (role === "patient") login = applicant;
         } else {
@@ -1898,11 +2024,8 @@ async function access(req, headers, store, data, local) {
               "Too many attempts. Wait five minutes before trying again.",
               429
             );
-          const attemptHash = await passwordHash(
-            password,
-            account?.salt || secret()
-          );
-          if (!account || account.password !== attemptHash) {
+          const valid = await matchesPassword(account, password);
+          if (!account || !valid) {
             if (account) {
               if (++account.failures >= 5) {
                 account.failures = 0;
@@ -1914,6 +2037,10 @@ async function access(req, headers, store, data, local) {
               "Incorrect email or password for this portal.",
               401
             );
+          }
+          if (!account.password.startsWith("$argon2id$")) {
+            account.password = await passwordHash(password);
+            delete account.salt;
           }
           if (oldAdmin) {
             account.email = email;
@@ -2064,16 +2191,19 @@ async function commitQueue(store, row, before, q) {
       "Queue storage limit reached. Please contact reception.",
       409
     );
-  if (!await store.commit(row.id, row.revision, json)) return false;
-  await deliver(store, q, row.revision + 1, events);
+  const job = events.length && store.pendingJobs && store.claimJobs && store.readMany ? deliveryJob(row.id, row.revision + 1, q, events, store.config?.origin) : void 0;
+  if (!await store.commit(row.id, row.revision, json, job)) return false;
+  if (job && store.defer)
+    store.defer(drainJobs(store).catch(() => console.error('{"event":"job_error"}')));
+  else if (!job && events.length) await deliver(store, q, row.revision + 1, events);
   if (store.files) {
     const fileIds = (queue) => [...queue.visits, ...queue.reservations || []].flatMap(
-      (v) => (v.files || []).map((file) => file.id)
+      (v) => (v.files || []).flatMap((file) => file.preview ? [file.id, file.preview.id] : [file.id])
     );
     const retained = new Set(fileIds(q));
     const ids = fileIds(before).filter((id) => !retained.has(id));
     for (let start2 = 0; start2 < ids.length; start2 += 500)
-      await store.files.clear(ids.slice(start2, start2 + 500)).catch(() => console.warn("Report cleanup needs attention."));
+      await store.files.clear(ids.slice(start2, start2 + 500)).catch(() => console.warn('{"event":"report_cleanup_failed"}'));
   }
   return true;
 }
@@ -2162,33 +2292,43 @@ function position(visits, ticket) {
   );
   visits.splice(at < 0 ? visits.length : at, 0, ticket);
 }
-async function mutate(store, data, user, role) {
+var publicActions = ["book", "cancel", "forget", "hold", "respond", "alerts"];
+var clinicalQueue = [
+  "pause",
+  "next",
+  "finish",
+  "skip",
+  "restore",
+  "priority",
+  "delay",
+  "respond",
+  "recall",
+  "timer"
+];
+var deskActions = [
+  ...clinicalQueue,
+  "walk-in",
+  "check-in",
+  "payment",
+  "edit-token",
+  "desk-next",
+  "desk-finish",
+  "cancel"
+];
+var permissions = {
+  patient: new Set(publicActions),
+  doctor: /* @__PURE__ */ new Set([...clinicalQueue, "summary", "route"]),
+  staff: new Set(deskActions),
+  admin: /* @__PURE__ */ new Set([...deskActions, "create", "edit", "reset", "listing"])
+};
+async function mutate(store, data, user, role, receipt) {
   const action = data.action;
-  const patientAction = action === "book" || action === "cancel" || action === "forget" || ["hold", "respond", "alerts"].includes(String(action));
-  if (!patientAction && !user)
+  if (!user && (role !== "patient" || !permissions.patient.has(String(action))))
     throw new ClinicError("Sign in to the correct portal.", 401);
-  if (!patientAction && user?.role === "patient")
-    throw new ClinicError("Staff or doctor access is required.", 403);
-  if (["create", "edit", "reset", "listing"].includes(String(action)) && user?.role !== "admin")
-    throw new ClinicError(
-      "Only an administrator can manage the doctor directory and reset queues.",
-      403
-    );
+  if (!permissions[user?.role ?? "patient"].has(String(action)) || role === "admin" && !user?.admin)
+    throw new ClinicError("This action is outside your assigned role.", 403);
   const id = queueId(data.code);
-  if (role === "doctor" && (user?.code !== id.slice(2) || ![
-    "pause",
-    "next",
-    "finish",
-    "skip",
-    "restore",
-    "priority",
-    "delay",
-    "respond",
-    "summary",
-    "route",
-    "recall",
-    "timer"
-  ].includes(String(action))))
+  if (role === "doctor" && user?.code !== id.slice(2))
     throw new ClinicError("This action is outside your assigned queue.", 403);
   if (action === "forget" && user?.role !== "patient")
     throw new ClinicError(
@@ -2196,14 +2336,18 @@ async function mutate(store, data, user, role) {
       403
     );
   if (action === "create") {
-    if ((await store.list()).length >= 30)
+    const rows = await store.list();
+    const previous = rows.find((r) => r.id === id);
+    if (receipt && previous && repeated(JSON.parse(previous.value), receipt)) return;
+    if (rows.length >= 30)
       throw new ClinicError("The doctor limit has been reached.");
     const requested = clean(data.hospital, 60).replace(/\s+/g, " ");
-    const names = (await store.list()).map(
+    const names = rows.map(
       (r) => JSON.parse(r.value).hospital || base
     );
     const hospital = names.find((h) => h.toLowerCase() === requested.toLowerCase()) || requested;
     const queue = start({ code: id.slice(2), hospital, ...settings(data) });
+    if (receipt) queue.requests = [receipt];
     log(queue, "Created queue", user);
     if (!await store.commit(id, 0, JSON.stringify(queue)))
       throw new ClinicError("Queue code already in use.", 409);
@@ -2562,11 +2706,28 @@ async function mutate(store, data, user, role) {
       default:
         throw new ClinicError("Unknown operation.");
     }
-  });
+  }, receipt);
   const saved = save;
   if (saved) await history(store, saved.id, saved.note);
 }
-function snapshot(rows, keys, session) {
+function operatorVisit(t, clinical) {
+  return {
+    key: t.key,
+    number: t.number,
+    name: t.name,
+    age: t.age,
+    gender: t.gender,
+    phone: t.phone,
+    status: t.status,
+    source: t.source,
+    time: t.time,
+    sample: t.sample,
+    fee: t.fee,
+    ...clinical ? { files: t.files, note: t.note, email: t.email } : {},
+    ...progress(t)
+  };
+}
+function snapshot(rows, keys, session, compact = false) {
   const { role, user, setup, legacy, googleClient, members, challenge } = session;
   const admin = user?.role === "admin" && user.admin === true;
   const staff = user?.role === "staff";
@@ -2633,7 +2794,7 @@ function snapshot(rows, keys, session) {
       delay: q.delay,
       delayUntil: q.delayUntil,
       recallMinutes: q.recallMinutes ?? 2,
-      audit: operator ? q.audit : void 0,
+      audit: operator && !compact ? q.audit : void 0,
       round: q.round,
       date: q.date,
       paused: q.paused,
@@ -2641,21 +2802,7 @@ function snapshot(rows, keys, session) {
       waiting: q.visits.filter((t) => t.status === "waiting").map((t) => t.number),
       samples: q.visits.some((t) => t.sample),
       ...operator ? {
-        visits: q.visits.map((t) => ({
-          key: t.key,
-          number: t.number,
-          name: t.name,
-          age: t.age,
-          gender: t.gender,
-          phone: t.phone,
-          status: t.status,
-          source: t.source,
-          time: t.time,
-          sample: t.sample,
-          fee: t.fee,
-          ...admin ? { files: t.files, note: t.note, email: t.email } : {},
-          ...progress(t)
-        }))
+        visits: q.visits.map((t) => operatorVisit(t, admin && !compact))
       } : {},
       ...user?.role === "doctor" && user.code === q.code ? {
         roster: q.visits.map((t) => ({
@@ -2689,7 +2836,31 @@ function snapshot(rows, keys, session) {
   };
 }
 var MAX_UPLOAD = 4 * 1024 * 1024;
-async function report(store, user, data, file) {
+async function readBounded(req, limit) {
+  const reader = req.body?.getReader();
+  if (!reader) return new Uint8Array();
+  const chunks = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (total > limit) {
+      void reader.cancel().catch(() => {
+      });
+      throw new ClinicError("Request too large.", 413);
+    }
+    chunks.push(value);
+  }
+  const result = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    result.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return result;
+}
+async function report(store, user, data, file, receipt) {
   const id = queueId(data.code), row = await store.read(id);
   if (!row || !store.files)
     throw new ClinicError("Report storage unavailable.", 503);
@@ -2704,12 +2875,14 @@ async function report(store, user, data, file) {
   if (!file) {
     const item2 = t.files?.find((x) => x.id === data.file);
     if (!item2) throw new ClinicError("Report not found.", 404);
-    const bytes2 = await store.files.get(item2.id);
+    const preview2 = data.preview === true && item2.preview;
+    const bytes2 = await store.files.get(preview2 ? preview2.id : item2.id);
     if (!bytes2) throw new ClinicError("File unavailable.", 404);
+    const mime2 = preview2 ? "image/webp" : item2.mime;
     return new Response(bytes2, {
       headers: {
-        "Content-Type": item2.mime,
-        "Content-Disposition": 'attachment; filename="visit-report.' + item2.mime.split("/")[1] + '"',
+        "Content-Type": mime2,
+        "Content-Disposition": 'attachment; filename="visit-report.' + mime2.split("/")[1] + '"',
         "X-Content-Type-Options": "nosniff",
         "Cache-Control": "private, no-store",
         "Content-Security-Policy": "default-src 'none'; sandbox"
@@ -2718,21 +2891,34 @@ async function report(store, user, data, file) {
   }
   if (isDoctor || admin)
     throw new ClinicError("Only the patient can upload.", 403);
+  if (receipt && repeated(q, receipt)) return;
   if (file.length > MAX_UPLOAD)
     throw new ClinicError("Maximum file size is 4 MB.", 413);
+  const previewSize = data.previewSize ?? 0;
+  if (typeof previewSize !== "number" || !Number.isInteger(previewSize) || previewSize < 0 || previewSize > 131072 || previewSize >= file.length)
+    throw new ClinicError("Invalid image preview.");
+  const preview = previewSize ? file.subarray(file.length - previewSize) : void 0;
+  if (preview) {
+    if (preview.length < 32 || !/^RIFF....WEBPVP8[ LX]$/s.test(String.fromCharCode(...preview.subarray(0, 16))) || new DataView(preview.buffer, preview.byteOffset).getUint32(4, true) !== preview.length - 8)
+      throw new ClinicError("Invalid WebP preview.");
+    file = file.subarray(0, file.length - previewSize);
+  }
   const starts = (arr) => arr.every((n, i) => file[i] === n);
   const mime = starts([37, 80, 68, 70, 45]) ? "application/pdf" : starts([255, 216, 255]) ? "image/jpeg" : starts([137, 80, 78, 71, 13, 10, 26, 10]) ? "image/png" : "";
-  if (!mime || file.length < 32)
+  if (!mime || file.length < 32 || preview && mime === "application/pdf")
     throw new ClinicError("Choose a PDF, PNG or JPEG report.");
   const item = {
     id: secret(),
     name: clean(data.name, 90).replace(/[/\\]/g, "-"),
     size: file.length,
-    mime
+    mime,
+    preview: preview && { id: secret(), size: preview.length }
   };
   await store.files.put(item.id, file);
+  const remove = () => store.files.clear(item.preview ? [item.id, item.preview.id] : [item.id]);
   try {
-    await change2(store, id, (queue) => {
+    if (preview && item.preview) await store.files.put(item.preview.id, preview);
+    const inserted = await change2(store, id, (queue) => {
       const visit = [...queue.visits, ...queue.reservations || []].find(
         (v) => v.key === data.key && v.owner === user.id
       );
@@ -2745,9 +2931,10 @@ async function report(store, user, data, file) {
         throw new ClinicError("Up to three files per visit.", 409);
       (visit.files ??= []).push(item);
       log(queue, "Attached report", user, visit);
-    });
+    }, receipt);
+    if (!inserted) await remove();
   } catch (e) {
-    await store.files.remove(item.id);
+    await remove();
     throw e;
   }
 }
@@ -2763,7 +2950,14 @@ async function handleClinic(req, store, local = false) {
       throw new ClinicError("Invalid request.", 403);
     if (Number(req.headers.get("content-length") || 0) > (upload ? MAX_UPLOAD : 16384))
       throw new ClinicError("Request too large.", 413);
-    const raw = upload ? decodeURIComponent(req.headers.get("x-opd-file") || "") : await req.text();
+    let raw;
+    if (upload) {
+      try {
+        raw = decodeURIComponent(req.headers.get("x-opd-file") || "");
+      } catch {
+        throw new ClinicError("Invalid report metadata.");
+      }
+    } else raw = new TextDecoder().decode(await readBounded(req, 16384));
     if (raw.length > 12e3) throw new ClinicError("Request too large.", 413);
     let data;
     try {
@@ -2771,13 +2965,22 @@ async function handleClinic(req, store, local = false) {
     } catch {
       throw new ClinicError("Invalid JSON.");
     }
-    if (!data || typeof data !== "object")
+    if (!data || typeof data !== "object" || Array.isArray(data))
       throw new ClinicError("Check your request.");
     const { action } = data;
     if (typeof action !== "string" || data.portal === "display" && action !== "read")
       throw new ClinicError("Invalid operation.", 400);
     if (upload !== (action === "upload"))
       throw new ClinicError("Invalid upload.");
+    if (store.countHit && store.client && action !== "read") {
+      const auth = operations.has(action) || action === "captcha";
+      const bucket = await digest((auth ? "auth:" : "operation:") + store.client);
+      const minute = Math.floor(Date.now() / 6e4);
+      if (await store.countHit(bucket, minute) > (auth ? 30 : 180)) {
+        headers.set("Retry-After", String(60 - Math.floor(Date.now() / 1e3) % 60));
+        throw new ClinicError("Too many requests. Please wait a minute.", 429);
+      }
+    }
     if (action === "captcha") {
       if (data.portal !== "admin")
         throw new ClinicError("Administrator challenge only.", 403);
@@ -2795,6 +2998,27 @@ async function handleClinic(req, store, local = false) {
         403
       );
     const session = await access(req, headers, store, data, local);
+    if (action === "audit" || action === "records") {
+      const user = session.user;
+      if (!user || !(action === "audit" && user.role === "staff" || user.role === "admin" && user.admin))
+        throw new ClinicError("Insufficient access for this page.", 403);
+      if (!store.page) throw new ClinicError("Page unavailable.", 503);
+      const offset = data.offset ?? 0, limit = data.limit ?? 25;
+      if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0 || typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 100)
+        throw new ClinicError("Invalid page.");
+      const query = String(data.query || "").trim().toLowerCase().slice(0, 120);
+      const hospital = user.role === "staff" ? user.hospital || base : String(data.hospital || "");
+      const rows = await store.page(action, hospital, base, query, limit, offset);
+      const total = rows[0]?.total || 0;
+      if (action === "records") return send({
+        records: rows.map((r) => ({ code: r.code, v: operatorVisit(JSON.parse(r.item), true) })),
+        total
+      });
+      return send({
+        events: rows.map((r) => ({ ...JSON.parse(r.item), code: r.code })),
+        total
+      });
+    }
     if (action === "archive") {
       if (session.user?.role !== "admin" || !session.user.admin)
         throw new ClinicError("Administrator required.", 403);
@@ -2810,23 +3034,42 @@ async function handleClinic(req, store, local = false) {
     }
     if (action === "download" || upload) {
       if (!session.user) throw new ClinicError("Visit access required.", 401);
+      const file = upload ? await readBounded(req, MAX_UPLOAD) : void 0;
       const res = await report(
         store,
         session.user,
         data,
-        upload ? new Uint8Array(await req.arrayBuffer()) : void 0
+        file,
+        upload ? await receiptFor(req, session.user, raw, file) : void 0
       );
       return res || send({ ok: true });
     }
     if (action !== "read" && !operations.has(String(action)))
-      await mutate(store, data, session.user, session.role);
+      await mutate(store, data, session.user, session.role, await receiptFor(req, session.user, raw));
     const keys = new Set(
       data.portal !== "display" && Array.isArray(data.keys) ? data.keys.filter(validKey).slice(0, 50) : []
     );
     if (action === "logout") keys.clear();
     if (action === "book" && validKey(data.key)) keys.add(data.key);
-    const queues = await readQueues(store);
-    const result = snapshot(queues, keys, session);
+    const cache2 = action === "read" && session.role === "patient" && !session.user && !keys.size && store.versions ? store.cache : void 0;
+    const cacheKey = async (rows) => "opd:directory:v1:" + await digest(JSON.stringify([
+      new URL(req.url).origin,
+      today(),
+      rows.map((r) => [r.id, r.revision]).sort()
+    ]));
+    const cached = cache2 && await cache2.get(await cacheKey(await store.versions()));
+    const queues = cached ? [] : await readQueues(store);
+    const result = snapshot(queues, keys, session, data.compact === true);
+    if (cached) result.doctors = cached.map((d) => ({ ...d, clock: Date.now() }));
+    else if (cache2) {
+      let expires = Math.min(Date.now() + 5e3, (Math.floor(Date.now() / 6e4) + 1) * 6e4);
+      for (const row of queues) {
+        const q = JSON.parse(row.value);
+        const deadline = q.visits.find((v) => v.status === "called" && !v.responded)?.deadline;
+        if (deadline && !q.paused) expires = Math.min(expires, deadline);
+      }
+      cache2.put(await cacheKey(queues), result.doctors, expires);
+    }
     const cfg = store.config;
     result.ownerRequired = ownerRequired && session.setup;
     if (result.ownerRequired) result.setupConfigured = cfg?.setupConfigured;
@@ -2839,6 +3082,7 @@ async function handleClinic(req, store, local = false) {
   } catch (error) {
     if (error instanceof ClinicError)
       return send({ error: error.message }, error.status);
+    console.error('{"event":"clinic_error"}');
     return send(
       { error: "Clinic data is temporarily unavailable. Please try again." },
       503
@@ -2847,6 +3091,7 @@ async function handleClinic(req, store, local = false) {
 }
 export {
   ClinicError,
+  drainJobs,
   googleProof,
   handleClinic,
   tick,

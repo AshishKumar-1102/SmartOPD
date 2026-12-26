@@ -1,18 +1,35 @@
 import { lastDate, slots, slotCapacity, startTime } from "./schedule.ts";
 import { issue, verify } from "./captcha.ts";
+import { passwordHash, verifyHash, timingSafeEqual } from "#password";
 import {
   deliver,
+  deliveryJob,
+  drainJobs,
   deliveryEvents,
   subscription,
   type Settings,
   type Subscription,
 } from "./delivery.ts";
 import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from "jose";
-export { whatsappConfig } from "./delivery.ts";
+export { whatsappConfig, drainJobs } from "./delivery.ts";
 // Shared by the hosted Worker and the standalone Node server.
 export type Row = { id: string; revision: number; value: string };
 export type Store = {
   config?: Settings;
+  client?: string;
+  countHit?(bucket: string, window: number): Promise<number>;
+  versions?(): Promise<Pick<Row, "id" | "revision">[]>;
+  page?(action: "audit" | "records", hospital: string, fallback: string, query: string,
+    limit: number, offset: number): Promise<{ code: string; item: string; total: number }[]>;
+  cache?: {
+    get(key: string): Promise<Summary[] | undefined>;
+    put(key: string, doctors: Summary[], expires: number): void;
+  };
+  defer?(job: Promise<unknown>): void;
+  pendingJobs?(): Promise<{id: string; created: number; payload: string}[]>;
+  claimJobs?(ids: string[]): Promise<string[]>;
+  seedMany?(rows: Pick<Row, "id" | "value">[]): Promise<void>;
+  readMany?(ids: string[]): Promise<Row[]>;
   files?: {
     clear: (ids: string[]) => Promise<void>;
     put: (id: string, data: Uint8Array) => Promise<void>;
@@ -23,7 +40,7 @@ export type Store = {
   archives?(offset: number): Promise<Row[]>;
   read(id: string): Promise<Row | null>;
   // Expected revision 0 means insert only. False indicates a conflicting write.
-  commit(id: string, revision: number, data: string): Promise<boolean>;
+  commit(id: string, revision: number, data: string, job?: string): Promise<boolean>;
 };
 export type Status =
   | "scheduled"
@@ -47,7 +64,10 @@ export type Note = {
   followUp: string;
   advice: string;
 };
-export type Report = { id: string; name: string; mime: string; size: number };
+export type Report = {
+  id: string; name: string; mime: string; size: number;
+  preview?: { id: string; size: number };
+};
 export type Payment = {
   amount: number;
   method: "Pending" | "Cash" | "UPI";
@@ -114,6 +134,7 @@ export type Doctor = {
 export type Queue = Doctor &
   Extra & {
     audit?: Log[];
+    requests?: Receipt[];
     date: string;
     round: string;
     paused: boolean;
@@ -332,6 +353,7 @@ async function change(
   store: Store,
   id: string,
   update: (queue: Queue, revision: number) => void,
+  receipt?: Receipt,
 ) {
   for (let n = 0; n < 24; n++) {
     const row = await store.read(id);
@@ -346,31 +368,38 @@ async function change(
       continue;
     }
     const before: Queue = JSON.parse(row.value);
+    if (receipt && repeated(q, receipt)) return false;
     releaseDue(q);
     update(q, row.revision);
-    if (JSON.stringify(before) === JSON.stringify(q)) return;
-    if (await commitQueue(store, row, before, q)) return;
+    if (JSON.stringify(q) === row.value) return false;
+    if (receipt) q.requests = [...(q.requests || []).slice(-127), receipt];
+    if (await commitQueue(store, row, before, q)) return true;
   }
   throw new ClinicError("The queue is busy. Refresh and try again.", 409);
 }
 async function readQueues(store: Store): Promise<Row[]> {
   let rows = (await store.list()).filter((r) => r.id.startsWith("q:"));
-  if (!initial.every((d) => rows.some((r) => r.id === "q:" + d.code))) {
-    for (const d of initial)
-      if (!rows.some((r) => r.id === "q:" + d.code))
-        await store.commit("q:" + d.code, 0, JSON.stringify(seed(d)));
+  const present = new Set(rows.map(r => r.id));
+  const missing = initial.filter(d => !present.has("q:" + d.code));
+  if (missing.length) {
+    const seeds = missing.map(d => ({ id: "q:" + d.code, value: JSON.stringify(seed(d)) }));
+    if (store.seedMany) await store.seedMany(seeds);
+    else for (const row of seeds) await store.commit(row.id, 0, row.value);
     rows = (await store.list()).filter((r) => r.id.startsWith("q:"));
   }
+  let conflict = false;
   for (const row of rows) {
     const q: Queue = JSON.parse(row.value);
-    if (q.date !== today()) {
-      await commitQueue(store, row, q, rollover(q));
-      Object.assign(row, await store.read(row.id));
-    } else if (releaseDue(q) || expire(q)) {
-      await commitQueue(store, row, JSON.parse(row.value), q);
-      Object.assign(row, await store.read(row.id));
-    }
+    const next = q.date !== today() ? rollover(q) :
+      releaseDue(q) || expire(q) ? q : undefined;
+    if (!next) continue;
+    if (await commitQueue(store, row, JSON.parse(row.value), next)) {
+      row.value = JSON.stringify(next);
+      row.revision++;
+    } else conflict = true;
   }
+  // Refresh all contested rows with one read, even at midnight.
+  if (conflict) rows = (await store.list()).filter(r => r.id.startsWith("q:"));
   return rows.sort((a, b) => a.id.localeCompare(b.id));
 }
 const bytes = (s: string) => new TextEncoder().encode(s);
@@ -378,7 +407,7 @@ const hex = (buffer: ArrayBuffer) =>
   Array.from(new Uint8Array(buffer), (b) =>
     b.toString(16).padStart(2, "0"),
   ).join("");
-async function passwordHash(password: string, salt: string) {
+async function legacyHash(password: string, salt: string) {
   const key = await crypto.subtle.importKey(
     "raw",
     bytes(password),
@@ -399,8 +428,36 @@ async function passwordHash(password: string, salt: string) {
     ),
   );
 }
+async function matchesPassword(account: Account | undefined, password: string) {
+  if (!account?.password) {
+    await passwordHash(password);
+    return false;
+  }
+  if (account.password.startsWith("$argon2id$"))
+    return verifyHash(account.password, password);
+  if (!account.salt || !/^[0-9a-f]{64}$/.test(account.password)) return false;
+  const attempt = await legacyHash(password, account.salt);
+  return timingSafeEqual(bytes(attempt), bytes(account.password));
+}
 async function digest(text: string) {
   return hex(await crypto.subtle.digest("SHA-256", bytes(text)));
+}
+type Receipt = { key: string; fingerprint: string };
+async function receiptFor(req: Request, user: Account | undefined, raw: string, file?: Uint8Array) {
+  const key = req.headers.get("Idempotency-Key");
+  if (key === null) return;
+  if (!/^[a-zA-Z0-9_-]{16,100}$/.test(key))
+    throw new ClinicError("Invalid idempotency key.");
+  const fileHash = file ? hex(await crypto.subtle.digest("SHA-256", file)) : "";
+  // The first anonymous booking assigns a new cookie, which may be lost in transit.
+  const actor = user?.id.startsWith("device-") ? "guest" : user?.id || "guest";
+  return { key: await digest(actor + ":" + key), fingerprint: await digest(raw + ":" + fileHash) };
+}
+function repeated(queue: Queue, receipt: Receipt) {
+  const previous = queue.requests?.find(r => r.key === receipt.key);
+  if (previous && previous.fingerprint !== receipt.fingerprint)
+    throw new ClinicError("This request key was already used for a different operation.", 409);
+  return !!previous;
 }
 const SESSION_SECONDS = 6 * 3600;
 export type Role = "patient" | "staff" | "doctor" | "admin";
@@ -414,7 +471,7 @@ type Account = {
   hospital?: string;
   pending?: boolean;
   google?: string;
-  salt: string;
+  salt?: string;
   password: string;
   failures: number;
   lockedUntil: number;
@@ -500,7 +557,6 @@ function makeAccount(role: Role, email: string, name: string): Account {
     email,
     name,
     id: secret(),
-    salt: secret(),
     password: "",
     failures: 0,
     lockedUntil: 0,
@@ -585,7 +641,9 @@ async function access(
         "; Max-Age=" +
         seconds +
         "; Path=/; HttpOnly; SameSite=Strict" +
-        (local ? "" : "; Secure"),
+        (local && new URL(req.url).protocol === "http:" &&
+          ["127.0.0.1", "localhost"].includes(new URL(req.url).hostname)
+          ? "" : "; Secure"),
     );
   const session = data.portal === "display" ? "" : readCookie(cookieName);
   if (action === "setup" && role !== "admin")
@@ -753,10 +811,7 @@ async function access(
             member = makeAccount(data.kind, email, clean(data.name));
             if (!/\p{L}/u.test(member.name))
               throw new ClinicError("Enter a valid name.");
-            member.password = await passwordHash(
-              passwordOf(data.password),
-              member.salt,
-            );
+            member.password = await passwordHash(passwordOf(data.password));
             dir.accounts.push(member);
           } else {
             member = dir.accounts.find((u) => u.id === data.member);
@@ -790,15 +845,11 @@ async function access(
         if (!user) throw new ClinicError("Sign in first.", 401);
         if (
           user.password &&
-          (await passwordHash(passwordOf(data.current), user.salt)) !==
-            user.password
+          !(await matchesPassword(user, passwordOf(data.current)))
         )
           throw new ClinicError("Check the current password.", 401);
-        user.salt = secret();
-        user.password = await passwordHash(
-          passwordOf(data.password),
-          user.salt,
-        );
+        delete user.salt;
+        user.password = await passwordHash(passwordOf(data.password));
         user.sessions = [];
         login = user;
       } else {
@@ -835,7 +886,7 @@ async function access(
               );
             applicant.pending = true;
           }
-          applicant.password = await passwordHash(password, applicant.salt);
+          applicant.password = await passwordHash(password);
           dir.accounts.push(applicant);
           // Keep compatibility with legacy patient clients. Team members must sign in separately.
           if (role === "patient") login = applicant;
@@ -848,11 +899,8 @@ async function access(
               "Too many attempts. Wait five minutes before trying again.",
               429,
             );
-          const attemptHash = await passwordHash(
-            password,
-            account?.salt || secret(),
-          );
-          if (!account || account.password !== attemptHash) {
+          const valid = await matchesPassword(account, password);
+          if (!account || !valid) {
             if (account) {
               if (++account.failures >= 5) {
                 account.failures = 0;
@@ -864,6 +912,10 @@ async function access(
               "Incorrect email or password for this portal.",
               401,
             );
+          }
+          if (!account.password.startsWith("$argon2id$")) {
+            account.password = await passwordHash(password);
+            delete account.salt;
           }
           if (oldAdmin) {
             account.email = email;
@@ -1066,21 +1118,25 @@ async function commitQueue(store: Store, row: Row, before: Queue, q: Queue) {
       "Queue storage limit reached. Please contact reception.",
       409,
     );
-  if (!(await store.commit(row.id, row.revision, json))) return false;
-  await deliver(store, q, row.revision + 1, events);
+  const job = events.length && store.pendingJobs && store.claimJobs && store.readMany
+    ? deliveryJob(row.id, row.revision + 1, q, events, store.config?.origin) : undefined;
+  if (!(await store.commit(row.id, row.revision, json, job))) return false;
+  if (job && store.defer)
+    store.defer(drainJobs(store).catch(() => console.error('{"event":"job_error"}')));
+  else if (!job && events.length) await deliver(store, q, row.revision + 1, events);
   if (store.files) {
     // A reservation can move to today's line without changing its attachments.
     // Only remove files that disappeared in the committed revision.
     const fileIds = (queue: Queue) =>
       [...queue.visits, ...(queue.reservations || [])].flatMap((v) =>
-        (v.files || []).map((file) => file.id),
+        (v.files || []).flatMap(file => file.preview ? [file.id, file.preview.id] : [file.id]),
       );
     const retained = new Set(fileIds(q));
     const ids = fileIds(before).filter((id) => !retained.has(id));
     for (let start = 0; start < ids.length; start += 500)
       await store.files
         .clear(ids.slice(start, start + 500))
-        .catch(() => console.warn("Report cleanup needs attention."));
+        .catch(() => console.warn('{"event":"report_cleanup_failed"}'));
   }
   return true;
 }
@@ -1190,49 +1246,35 @@ function position(visits: Visit[], ticket: Visit) {
   );
   visits.splice(at < 0 ? visits.length : at, 0, ticket);
 }
+const publicActions = ["book", "cancel", "forget", "hold", "respond", "alerts"];
+const clinicalQueue = ["pause", "next", "finish", "skip", "restore", "priority",
+  "delay", "respond", "recall", "timer"];
+const deskActions = [...clinicalQueue, "walk-in", "check-in", "payment", "edit-token",
+  "desk-next", "desk-finish", "cancel"];
+const permissions: Record<Role, Set<string>> = {
+  patient: new Set(publicActions),
+  doctor: new Set([...clinicalQueue, "summary", "route"]),
+  staff: new Set(deskActions),
+  admin: new Set([...deskActions, "create", "edit", "reset", "listing"]),
+};
+
 async function mutate(
   store: Store,
   data: Input,
   user: Account | undefined,
   role: Role,
+  receipt?: Receipt,
 ) {
   const action = data.action;
-  const patientAction =
-    action === "book" ||
-    action === "cancel" ||
-    action === "forget" ||
-    ["hold", "respond", "alerts"].includes(String(action));
-  if (!patientAction && !user)
+  // Check the verified session first. The portal selects a cookie and
+  // never grants privileges on its own.
+  if (!user && (role !== "patient" || !permissions.patient.has(String(action))))
     throw new ClinicError("Sign in to the correct portal.", 401);
-  if (!patientAction && user?.role === "patient")
-    throw new ClinicError("Staff or doctor access is required.", 403);
-  if (
-    ["create", "edit", "reset", "listing"].includes(String(action)) &&
-    user?.role !== "admin"
-  )
-    throw new ClinicError(
-      "Only an administrator can manage the doctor directory and reset queues.",
-      403,
-    );
+  if (!permissions[user?.role ?? "patient"].has(String(action)) ||
+      (role === "admin" && !user?.admin))
+    throw new ClinicError("This action is outside your assigned role.", 403);
   const id = queueId(data.code);
-  if (
-    role === "doctor" &&
-    (user?.code !== id.slice(2) ||
-      ![
-        "pause",
-        "next",
-        "finish",
-        "skip",
-        "restore",
-        "priority",
-        "delay",
-        "respond",
-        "summary",
-        "route",
-        "recall",
-        "timer",
-      ].includes(String(action)))
-  )
+  if (role === "doctor" && user?.code !== id.slice(2))
     throw new ClinicError("This action is outside your assigned queue.", 403);
   if (action === "forget" && user?.role !== "patient")
     throw new ClinicError(
@@ -1240,16 +1282,20 @@ async function mutate(
       403,
     );
   if (action === "create") {
-    if ((await store.list()).length >= 30)
+    const rows = await store.list();
+    const previous = rows.find(r => r.id === id);
+    if (receipt && previous && repeated(JSON.parse(previous.value), receipt)) return;
+    if (rows.length >= 30)
       throw new ClinicError("The doctor limit has been reached.");
     const requested = clean(data.hospital, 60).replace(/\s+/g, " ");
-    const names = (await store.list()).map(
+    const names = rows.map(
       (r) => JSON.parse(r.value).hospital || base,
     );
     const hospital =
       names.find((h) => h.toLowerCase() === requested.toLowerCase()) ||
       requested;
     const queue = start({ code: id.slice(2), hospital, ...settings(data) });
+    if (receipt) queue.requests = [receipt];
     log(queue, "Created queue", user);
     if (!(await store.commit(id, 0, JSON.stringify(queue))))
       throw new ClinicError("Queue code already in use.", 409);
@@ -1716,14 +1762,23 @@ async function mutate(
       default:
         throw new ClinicError("Unknown operation.");
     }
-  });
+  }, receipt);
   const saved = save as { id: string; note: Note } | undefined;
   if (saved) await history(store, saved.id, saved.note);
+}
+function operatorVisit(t: Visit, clinical: boolean) {
+  return {
+    key: t.key, number: t.number, name: t.name, age: t.age, gender: t.gender,
+    phone: t.phone, status: t.status, source: t.source, time: t.time, sample: t.sample,
+    fee: t.fee, ...(clinical ? { files: t.files, note: t.note, email: t.email } : {}),
+    ...progress(t),
+  };
 }
 function snapshot(
   rows: Row[],
   keys: Set<string>,
   session: Awaited<ReturnType<typeof access>>,
+  compact = false,
 ): Snapshot {
   const { role, user, setup, legacy, googleClient, members, challenge } =
     session;
@@ -1815,7 +1870,7 @@ function snapshot(
       delay: q.delay,
       delayUntil: q.delayUntil,
       recallMinutes: q.recallMinutes ?? 2,
-      audit: operator ? q.audit : undefined,
+      audit: operator && !compact ? q.audit : undefined,
       round: q.round,
       date: q.date,
       paused: q.paused,
@@ -1826,23 +1881,7 @@ function snapshot(
       samples: q.visits.some((t) => t.sample),
       ...(operator
         ? {
-            visits: q.visits.map((t) => ({
-              key: t.key,
-              number: t.number,
-              name: t.name,
-              age: t.age,
-              gender: t.gender,
-              phone: t.phone,
-              status: t.status,
-              source: t.source,
-              time: t.time,
-              sample: t.sample,
-              fee: t.fee,
-              ...(admin
-                ? { files: t.files, note: t.note, email: t.email }
-                : {}),
-              ...progress(t),
-            })),
+            visits: q.visits.map(t => operatorVisit(t, admin && !compact)),
           }
         : {}),
       ...(user?.role === "doctor" && user.code === q.code
@@ -1879,11 +1918,35 @@ function snapshot(
   };
 }
 const MAX_UPLOAD = 4 * 1024 * 1024;
+async function readBounded(req: Request, limit: number) {
+  const reader = req.body?.getReader();
+  if (!reader) return new Uint8Array();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (total > limit) {
+      void reader.cancel().catch(() => {});
+      throw new ClinicError("Request too large.", 413);
+    }
+    chunks.push(value);
+  }
+  const result = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    result.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return result;
+}
 async function report(
   store: Store,
   user: Account | undefined,
   data: Input,
   file?: Uint8Array,
+  receipt?: Receipt,
 ) {
   const id = queueId(data.code),
     row = await store.read(id);
@@ -1911,13 +1974,15 @@ async function report(
   if (!file) {
     const item = t.files?.find((x) => x.id === data.file);
     if (!item) throw new ClinicError("Report not found.", 404);
-    const bytes = await store.files.get(item.id);
+    const preview = data.preview === true && item.preview;
+    const bytes = await store.files.get(preview ? preview.id : item.id);
     if (!bytes) throw new ClinicError("File unavailable.", 404);
+    const mime = preview ? "image/webp" : item.mime;
     return new Response(bytes, {
       headers: {
-        "Content-Type": item.mime,
+        "Content-Type": mime,
         "Content-Disposition":
-          'attachment; filename="visit-report.' + item.mime.split("/")[1] + '"',
+          'attachment; filename="visit-report.' + mime.split("/")[1] + '"',
         "X-Content-Type-Options": "nosniff",
         "Cache-Control": "private, no-store",
         "Content-Security-Policy": "default-src 'none'; sandbox",
@@ -1926,8 +1991,21 @@ async function report(
   }
   if (isDoctor || admin)
     throw new ClinicError("Only the patient can upload.", 403);
+  if (receipt && repeated(q, receipt)) return;
   if (file.length > MAX_UPLOAD)
     throw new ClinicError("Maximum file size is 4 MB.", 413);
+  const previewSize = data.previewSize ?? 0;
+  if (typeof previewSize !== "number" || !Number.isInteger(previewSize) ||
+      previewSize < 0 || previewSize > 131072 || previewSize >= file.length)
+    throw new ClinicError("Invalid image preview.");
+  const preview = previewSize ? file.subarray(file.length - previewSize) : undefined;
+  if (preview) {
+    if (preview.length < 32 ||
+        !/^RIFF....WEBPVP8[ LX]$/s.test(String.fromCharCode(...preview.subarray(0, 16))) ||
+        new DataView(preview.buffer, preview.byteOffset).getUint32(4, true) !== preview.length - 8)
+      throw new ClinicError("Invalid WebP preview.");
+    file = file.subarray(0, file.length - previewSize);
+  }
   const starts = (arr: number[]) => arr.every((n, i) => file[i] === n);
   const mime = starts([37, 80, 68, 70, 45])
     ? "application/pdf"
@@ -1936,17 +2014,20 @@ async function report(
       : starts([137, 80, 78, 71, 13, 10, 26, 10])
         ? "image/png"
         : "";
-  if (!mime || file.length < 32)
+  if (!mime || file.length < 32 || (preview && mime === "application/pdf"))
     throw new ClinicError("Choose a PDF, PNG or JPEG report.");
   const item: Report = {
     id: secret(),
     name: clean(data.name, 90).replace(/[/\\]/g, "-"),
     size: file.length,
     mime,
+    preview: preview && { id: secret(), size: preview.length },
   };
   await store.files.put(item.id, file);
+  const remove = () => store.files!.clear(item.preview ? [item.id, item.preview.id] : [item.id]);
   try {
-    await change(store, id, (queue) => {
+    if (preview && item.preview) await store.files.put(item.preview.id, preview);
+    const inserted = await change(store, id, (queue) => {
       const visit = [...queue.visits, ...(queue.reservations || [])].find(
         (v) => v.key === data.key && v.owner === user.id,
       );
@@ -1963,9 +2044,10 @@ async function report(
         throw new ClinicError("Up to three files per visit.", 409);
       (visit.files ??= []).push(item);
       log(queue, "Attached report", user, visit);
-    });
+    }, receipt);
+    if (!inserted) await remove();
   } catch (e) {
-    await store.files.remove(item.id);
+    await remove();
     throw e;
   }
 }
@@ -1997,9 +2079,11 @@ export async function handleClinic(
       (upload ? MAX_UPLOAD : 16384)
     )
       throw new ClinicError("Request too large.", 413);
-    const raw = upload
-      ? decodeURIComponent(req.headers.get("x-opd-file") || "")
-      : await req.text();
+    let raw: string;
+    if (upload) {
+      try { raw = decodeURIComponent(req.headers.get("x-opd-file") || ""); }
+      catch { throw new ClinicError("Invalid report metadata."); }
+    } else raw = new TextDecoder().decode(await readBounded(req, 16384));
     if (raw.length > 12000) throw new ClinicError("Request too large.", 413);
     let data: Input;
     try {
@@ -2007,7 +2091,7 @@ export async function handleClinic(
     } catch {
       throw new ClinicError("Invalid JSON.");
     }
-    if (!data || typeof data !== "object")
+    if (!data || typeof data !== "object" || Array.isArray(data))
       throw new ClinicError("Check your request.");
     const { action } = data;
     if (
@@ -2017,6 +2101,15 @@ export async function handleClinic(
       throw new ClinicError("Invalid operation.", 400);
     if (upload !== (action === "upload"))
       throw new ClinicError("Invalid upload.");
+    if (store.countHit && store.client && action !== "read") {
+      const auth = operations.has(action) || action === "captcha";
+      const bucket = await digest((auth ? "auth:" : "operation:") + store.client);
+      const minute = Math.floor(Date.now() / 60000);
+      if (await store.countHit(bucket, minute) > (auth ? 30 : 180)) {
+        headers.set("Retry-After", String(60 - Math.floor(Date.now() / 1000) % 60));
+        throw new ClinicError("Too many requests. Please wait a minute.", 429);
+      }
+    }
     if (action === "captcha") {
       if (data.portal !== "admin")
         throw new ClinicError("Administrator challenge only.", 403);
@@ -2034,6 +2127,27 @@ export async function handleClinic(
         403,
       );
     const session = await access(req, headers, store, data, local);
+    if (action === "audit" || action === "records") {
+      const user = session.user;
+      if (!user || !((action === "audit" && user.role === "staff") ||
+          (user.role === "admin" && user.admin)))
+        throw new ClinicError("Insufficient access for this page.", 403);
+      if (!store.page) throw new ClinicError("Page unavailable.", 503);
+      const offset = data.offset ?? 0, limit = data.limit ?? 25;
+      if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0 ||
+          typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 100)
+        throw new ClinicError("Invalid page.");
+      const query = String(data.query || "").trim().toLowerCase().slice(0, 120);
+      const hospital = user.role === "staff" ? user.hospital || base : String(data.hospital || "");
+      const rows = await store.page(action, hospital, base, query, limit, offset);
+      const total = rows[0]?.total || 0;
+      if (action === "records") return send({
+        records: rows.map(r => ({ code: r.code, v: operatorVisit(JSON.parse(r.item), true) })), total,
+      });
+      return send({
+        events: rows.map(r => ({ ...JSON.parse(r.item), code: r.code })), total,
+      });
+    }
     if (action === "archive") {
       if (session.user?.role !== "admin" || !session.user.admin)
         throw new ClinicError("Administrator required.", 403);
@@ -2049,16 +2163,18 @@ export async function handleClinic(
     }
     if (action === "download" || upload) {
       if (!session.user) throw new ClinicError("Visit access required.", 401);
+      const file = upload ? await readBounded(req, MAX_UPLOAD) : undefined;
       const res = await report(
         store,
         session.user,
         data,
-        upload ? new Uint8Array(await req.arrayBuffer()) : undefined,
+        file,
+        upload ? await receiptFor(req, session.user, raw, file) : undefined,
       );
       return res || send({ ok: true });
     }
     if (action !== "read" && !operations.has(String(action)))
-      await mutate(store, data, session.user, session.role);
+      await mutate(store, data, session.user, session.role, await receiptFor(req, session.user, raw));
     const keys = new Set<string>(
       data.portal !== "display" && Array.isArray(data.keys)
         ? data.keys.filter(validKey).slice(0, 50)
@@ -2066,8 +2182,26 @@ export async function handleClinic(
     );
     if (action === "logout") keys.clear();
     if (action === "book" && validKey(data.key)) keys.add(data.key);
-    const queues = await readQueues(store);
-    const result = snapshot(queues, keys, session);
+    const cache = action === "read" && session.role === "patient" &&
+      !session.user && !keys.size && store.versions ? store.cache : undefined;
+    const cacheKey = async (rows: Pick<Row, "id" | "revision">[]) =>
+      "opd:directory:v1:" + await digest(JSON.stringify([
+        new URL(req.url).origin, today(), rows.map(r => [r.id, r.revision]).sort(),
+      ]));
+    const cached = cache && await cache.get(await cacheKey(await store.versions!()));
+    const queues = cached ? [] : await readQueues(store);
+    const result = snapshot(queues, keys, session, data.compact === true);
+    if (cached) result.doctors = cached.map(d => ({ ...d, clock: Date.now() }));
+    else if (cache) {
+      // Never cache past a scheduled release or an automatic recall.
+      let expires = Math.min(Date.now() + 5000, (Math.floor(Date.now() / 60000) + 1) * 60000);
+      for (const row of queues) {
+        const q: Queue = JSON.parse(row.value);
+        const deadline = q.visits.find(v => v.status === "called" && !v.responded)?.deadline;
+        if (deadline && !q.paused) expires = Math.min(expires, deadline);
+      }
+      cache.put(await cacheKey(queues), result.doctors, expires);
+    }
     const cfg = store.config;
     result.ownerRequired = ownerRequired && session.setup;
     if (result.ownerRequired) result.setupConfigured = cfg?.setupConfigured;
@@ -2080,6 +2214,7 @@ export async function handleClinic(
   } catch (error) {
     if (error instanceof ClinicError)
       return send({ error: error.message }, error.status);
+    console.error('{"event":"clinic_error"}');
     return send(
       { error: "Clinic data is temporarily unavailable. Please try again." },
       503,

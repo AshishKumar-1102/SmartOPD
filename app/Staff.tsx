@@ -10,6 +10,7 @@ import {
 } from "./Care";
 import { ShareVisit } from "./Documents";
 import { Operations } from "./Operations";
+import { useSearch } from "./controls";
 import React, { useState } from "react";
 import {
   Check,
@@ -40,6 +41,7 @@ import {
 
 const english: Tr = (en) => en;
 type StaffProps = {
+  adminKey?: string;
   manage?: boolean;
   doctors: Summary[];
   q: Summary;
@@ -50,6 +52,7 @@ type StaffProps = {
   goTo: (s: string) => void;
 };
 export function Staff({
+  adminKey,
   manage = false,
   doctors,
   q,
@@ -71,14 +74,15 @@ export function Staff({
     setSelected(v.key);
     setModal(which);
   }
-  const found = visits.filter(
+  const term = useSearch(search);
+  const found = React.useMemo(() => visits.filter(
     (v) =>
       (filter === "all" || v.status === filter) &&
       [v.name, number(v.number), v.phone]
         .join(" ")
         .toLowerCase()
-        .includes(search.trim().toLowerCase()),
-  );
+        .includes(term),
+  ), [term, visits, filter]);
   async function submit(
     action: string,
     payload: Record<string, unknown> = {},
@@ -106,7 +110,7 @@ export function Staff({
           )}
         </div>
       </div>
-      <Operations q={q} doctors={doctors} run={run} busy={busy} />
+      <Operations q={q} doctors={doctors} run={run} busy={busy} adminKey={adminKey} />
       <Delay q={q} />
       <ScheduledVisits q={q} run={run} busy={busy} />
       <section className="card operator">
@@ -326,7 +330,14 @@ export function Staff({
               )}
             </div>
           ))}
-          {!found.length && <p className="empty">No matching visits.</p>}
+          {!found.length && <div role="status" className="results-empty">
+            <b>{term ? "No matching patients" : visits.length ? "No visits in this view" : "No visits yet"}</b>
+            {term || visits.length ? (
+              <button className="text" onClick={() => { setSearch(""); setFilter("all"); }}>
+                Show all visits
+              </button>
+            ) : <p>Online bookings and walk-ins will appear here.</p>}
+          </div>}
         </div>
         <div className="row spread stack-sm">
           <span className="small muted">

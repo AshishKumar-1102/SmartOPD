@@ -2,7 +2,7 @@ import React, { useState } from "react";
 import { Search, Clock3, UsersRound, Building2 } from "lucide-react";
 import type { Summary } from "../lib/clinic";
 import { Portrait } from "./Artwork";
-import { minutes, type Tr } from "./controls";
+import { minutes, useSearch, type Tr } from "./controls";
 
 function HospitalArt({ index }: { index: number }) {
   const variant = index % 3;
@@ -111,18 +111,27 @@ export function Directory({
   t: Tr;
 }) {
   const [query, set] = useState("");
-  const available = doctors.filter((d) => !d.hidden);
-  const names = [...new Set(available.map((d) => d.hospital!))];
-  const search = query.trim().toLowerCase();
+  const groups = React.useMemo(() => {
+    const map = new Map<string, Summary[]>();
+    for (const d of doctors) {
+      if (d.hidden) continue;
+      const name = d.hospital!;
+      if (!map.has(name)) map.set(name, []);
+      map.get(name)!.push(d);
+    }
+    return map;
+  }, [doctors]);
+  const names = [...groups.keys()];
+  const search = useSearch(query);
   const matches = (d: Summary) =>
     [d.doctor, d.specialty, d.code].join(" ").toLowerCase().includes(search);
   const found = hospital
-    ? available.filter((d) => d.hospital === hospital && matches(d))
+    ? (groups.get(hospital) || []).filter(matches)
     : [];
   const hospitals = names.filter(
     (n) =>
       n.toLowerCase().includes(search) ||
-      available.some((d) => d.hospital === n && matches(d)),
+      groups.get(n)!.some(matches),
   );
   return (
     <main className="container directory enter">
@@ -203,7 +212,7 @@ export function Directory({
               </button>
             ))
           : hospitals.map((n) => {
-              const group = available.filter((d) => d.hospital === n);
+              const group = groups.get(n)!;
               return (
                 <button
                   key={n}
@@ -227,8 +236,13 @@ export function Directory({
             })}
       </div>
       {!(hospital ? found : hospitals).length && (
-        <div className="card empty">
-          <p>{t("No matching listings.", "कोई मिलान नहीं मिला।")}</p>
+        <div className="card empty results-empty" role="status">
+          <Search aria-hidden="true" />
+          <h2>{search ? t("No matching listings", "कोई मिलान नहीं मिला") :
+            t("No listings available", "कोई सूची उपलब्ध नहीं है")}</h2>
+          <p className="muted">{search
+            ? t("Try a shorter name or a specialty.", "छोटा नाम या विशेषज्ञता खोजें।")
+            : t("Check back later or contact reception.", "बाद में देखें या रिसेप्शन से संपर्क करें।")}</p>
           {query && (
             <button className="text" onClick={() => set("")}>
               {t("Clear search", "खोज हटाएँ")}

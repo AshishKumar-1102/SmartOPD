@@ -6,6 +6,7 @@ import { runInNewContext } from "node:vm";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { unstable_startWorker as startWorker } from "wrangler";
+import { healthy } from "../scripts/deploy.mjs";
 
 const key = () => randomUUID().replaceAll("-", "");
 const setupKey = key();
@@ -28,6 +29,7 @@ async function start(persist, bindings = {}, outboundService) {
   });
   const { origin } = await worker.url;
   return {
+    origin,
     stop: () => worker.dispose(),
     get: (path) => fetch(origin + path),
     post: (data, headers = {}, file) =>
@@ -86,6 +88,18 @@ test("Workers serves the app, protects setup and routes API requests to D1", asy
     email: "staff@example.test", password: key(),
   };
   await success(await site.post(account));
+  const patient = { ...account, portal: "patient", email: "migration@example.test" };
+  await success(await site.post(patient));
+  const login = await site.post({ ...patient, action: "login" });
+  assert.equal((await success(login)).me.role, "patient");
+  assert.match(login.headers.get("set-cookie"), /HttpOnly; SameSite=Strict; Secure/);
+  assert.match(login.headers.get("x-request-id"), /^[a-f0-9]{32}$/);
+  assert.match(login.headers.get("server-timing"), /^clinic;dur=/);
+  const version = login.headers.get("x-opd-version");
+  assert.ok(version);
+  assert.equal(await healthy(site.origin, version), true);
+  for (const action of ["records", "audit"])
+    assert.equal((await site.post({ ...read, action })).status, 403);
 });
 
 test("Background push requests sound without an open page, including repeated token updates", async () => {
@@ -154,6 +168,8 @@ test("Worker sends an encrypted two-ahead push with WhatsApp disabled", async (t
       keys: { auth: Buffer.alloc(16, 3).toString("base64url"), p256dh: pair().publicKey },
     },
   }));
+  // Delivery runs after the API response through waitUntil.
+  for (let i = 0; !calls.length && i < 100; i++) await new Promise(resolve => setTimeout(resolve, 20));
   assert.equal(calls.length, 1);
   assert.equal(calls[0].url, endpoint);
   assert.equal(calls[0].urgency, "high");
@@ -195,7 +211,10 @@ test("D1 preserves simultaneous bookings and private reports across a Worker res
     const again = await success(await site.post(book, { cookie }));
     assert.equal(again.tickets[0].number, one.tickets[0].number);
     const upload = { ...visit, action: "upload", name: "example.pdf" };
-    await success(await site.post(upload, { cookie }, bytes));
+    const retryHeaders = { cookie, "Idempotency-Key": key() };
+    await success(await site.post(upload, retryHeaders, bytes));
+    await success(await site.post(upload, retryHeaders, bytes));
+    assert.equal((await site.post(upload, retryHeaders, bytes.subarray(0, 100))).status, 409);
     const reserved = await site.post({ ...book, ...scheduled });
     assert.equal((await success(reserved)).tickets[0].status, "scheduled");
     scheduledCookie = reserved.headers.get("set-cookie").split(";")[0];
@@ -210,6 +229,7 @@ test("D1 preserves simultaneous bookings and private reports across a Worker res
     assert.ok(!JSON.stringify(guest).includes(book.name));
     const saved = await success(await site.post(read, { cookie }));
     assert.equal(saved.tickets[0].name, book.name);
+    assert.equal(saved.tickets[0].files.length, 1);
     const file = saved.tickets[0].files[0].id;
     const download = { ...visit, action: "download", file };
     assert.equal((await site.post(download)).status, 401);

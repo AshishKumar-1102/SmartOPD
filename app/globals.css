@@ -5,6 +5,7 @@
   font-display: swap;
 }
 :root {
+  scrollbar-gutter: stable;
   --bg: #f2f8f5;
   --ink: #1e3936;
   --muted: #526963;
@@ -138,9 +139,11 @@ small {
 .full {
   width: 100%;
 }
-.enter,
-.pair {
-  animation: appear 0.44s var(--ease) both;
+.enter { animation: page-in 240ms var(--ease) both; }
+.pair { animation: appear 280ms var(--ease) both; }
+@keyframes page-in {
+  from { opacity: 0; translate: 0 5px; }
+  to { opacity: 1; translate: none; }
 }
 @keyframes appear {
   from {
@@ -1012,23 +1015,32 @@ body:has(dialog[open]) .toast {
   padding: 6px 12px;
   margin: auto;
 }
-.skeleton {
-  margin-top: 32px;
+.clinic-loading { padding-block: clamp(42px, 7vh, 80px); }
+.loading-rows { display: grid; gap: 12px; margin-block: 22px; }
+.loading-title, .loading-choice, .loading-rows span, .image-skeleton {
+  display: block;
+  background: linear-gradient(105deg, #dcebe5 20%, #f4faf7 45%, #dcebe5 70%);
+  background-size: 220% 100%;
+  animation: shimmer 1.6s infinite linear;
+  border-radius: 14px;
+}
+.loading-title { width: min(410px, 80%); height: 48px; margin: 31px 0 62px; }
+.loading-choice { height: 303px; }
+.loading-rows span { height: 64px; }
+.results-empty {
   display: grid;
-  grid-template-columns: 1.21fr 1fr;
-  gap: 24px;
+  justify-items: center;
+  gap: 8px;
+  padding: 32px 16px;
+  margin-block: 16px;
+  text-align: center;
+  overflow-wrap: anywhere;
+  border: 1px dashed var(--edge);
+  border-radius: 16px;
 }
-.skeleton div {
-  background: linear-gradient(95deg, #ebeef2, #f6f7f8, #ebeef2);
-  background-size: 200%;
-  animation: shimmer 1.8s infinite linear;
-  border-radius: 21px;
-  height: 445px;
-}
-.skeleton div:first-child {
-  grid-column: 1/-1;
-  height: 200px;
-}
+.results-empty svg { color: var(--brand); }
+.results-empty h2 { font-size: 1.18rem; }
+.audit-pager { padding-block: 16px; flex-wrap: wrap; }
 .sign-in {
   padding-top: 65px;
   max-width: 456px;
@@ -1364,8 +1376,7 @@ body:has(dialog[open]) .toast {
     gap: 7px;
     font-size: 0.915rem;
   }
-  .pair,
-  .skeleton {
+  .pair {
     grid-template-columns: minmax(0, 1fr);
     gap: 18px;
   }
@@ -2972,10 +2983,10 @@ details[open] > summary {
   border-top: 1px solid var(--line);
   padding: 12px 0;
 }
-.report-preview img {
+.report-preview img, .image-skeleton {
   display: block;
-  max-width: 100%;
-  max-height: 55vh;
+  width: 100%;
+  height: min(55svh, 420px);
   object-fit: contain;
 }
 .report-preview a {
@@ -3910,6 +3921,20 @@ header .staff-button svg {
 }
 .challenge .row {
   gap: 8px;
+}
+.challenge .row:has(audio) { min-height: 64px; }
+.directory-choice, .record-row > *, .audit .row > div { min-width: 0; overflow-wrap: anywhere; }
+.status-tabs b, .wait-line, .count { font-variant-numeric: tabular-nums; }
+.directory-choice .choice-copy small { min-height: 3.1em; }
+@media (max-width: 520px) {
+  .audit-pager { gap: 8px; justify-content: space-between; }
+  .audit-pager span { order: -1; flex: 0 0 100%; text-align: center; }
+  .visit-list .visit { gap: 10px; flex-wrap: wrap; }
+  .visit-list .grow { flex-basis: 38%; }
+  .report-preview .actions, .choice-tail, .wait-line { flex-wrap: wrap; }
+  .directory-top .field, .filter-records .field { min-width: 0; width: 100%; }
+  .directory-top input, .filter-records input, .audit input { font-size: 16px; min-width: 0; }
+  .loading-choice { height: 236px; }
 }
 .admin-head {
   margin-top: 34px;

@@ -22,12 +22,14 @@ npm ci
 npm run build
 npm test
 npm run test:worker
+npm run test:browser
 npx wrangler login
 npm run deploy
 ```
 
 - This checkout targets the existing `smartopd` Worker and its `smartopd-db` D1 database. Keep the `DB` binding and database ID in `wrangler.jsonc` to retain visits and accounts. For a **separate installation**, change the Worker name and replace the D1 entry with `{ "binding": "DB" }` before deployment. [Wrangler can provision a fresh D1 database](https://developers.cloudflare.com/workers/wrangler/configuration/#automatic-provisioning). The first API request creates the tables and starter queues.
-- For Git-based Workers Builds, use the repository root, `npm run build` as the build command and `npx wrangler deploy` as the deploy command. Include the Worker source and configuration in the connected branch. A deployment from an older static-only branch can bring back the 404.
+- For Git-based Workers Builds, use the repository root. Use `npm run deploy` to run the build and release checks together. The checked release command expects an existing Worker with a single active version. Use `npm run build && npx wrangler deploy` for the first deployment of a separate installation.
+- The browser test uses installed Chrome. Set `CHROME_CHANNEL=msedge` to run it in Edge. The Worker and browser tests use temporary local databases. Use `npm run deploy -- --dry-run` to check the bundle without publishing.
 - For a local Cloudflare preview, use `npm run dev:worker`. It uses a separate local D1 database under `.wrangler/`. The Worker tests use temporary storage. The desktop server still uses `data/clinic.sqlite`.
 - To check the deployed service, open **Patient**. The hospital directory should load and the browser Network panel should show a 200 JSON response to `POST /api/clinic`. Opening that API address directly uses GET and returns 405.
 
@@ -178,6 +180,47 @@ Save a file and refresh the browser to see changes. Stop the dev process before 
 The React patient, doctor, staff and administration flows now share one server and one URL. The old mixed-case imports, parent project dependency, browser PIN, public patient list and separate API URL were removed. The server checks the staff password, enforces queue state and guards against duplicate bookings and simultaneous staff actions. Each receipt has its own private code. Resetting a queue invalidates old codes even when a number is reused.
 
 The desktop edition uses built-in SQLite and server-sent change events with periodic refresh. The hosted edition uses D1 and five-second polling with browser tab synchronization. It stores private sample reports in 1 MiB parts to fit [D1 row limits](https://developers.cloudflare.com/d1/platform/limits/). Uploads have a 128 MiB total storage budget to leave space for queue data. Both editions share the same React screens and queue logic. They use separate databases and passwords. The old MongoDB database was never copied or modified.
+
+## Performance and operations
+
+### What runs by default
+
+- PDF generation and QR scanning load on demand. Keep `public/chunks/` with the matching `public/app.js` and `backend/password.mjs` with the desktop release. The desktop server negotiates Brotli for static text assets. [Cloudflare handles HTTP content encoding at the edge](https://developers.cloudflare.com/workers/runtime-apis/fetch/).
+- Search waits 250 ms after typing. The browser requests compact queue updates and fetches audit events and administrator records separately. Both support `offset`, `limit` (1–100), and `query`. Records also support `hospital`. Staff audit access follows the assigned hospital. Saved summaries page through five booking histories. Live queue order stays complete for calling tokens and calculating positions.
+- Large JPEG and PNG reports get a separate WebP preview when the browser can produce a smaller image within the upload budget. Open the original for detail. The original file is unchanged. The two files have the same access checks, backup and cleanup rules. Only fictional demo reports belong here.
+- New passwords use Argon2id with a unique salt, 19 MiB of memory, two passes and one lane, following [OWASP password storage guidance](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html). A successful password login upgrades the previous PBKDF2 hash. The desktop uses a dedicated thread. Check register, login and password change on the target Worker plan before rollout. WebAssembly hashing can exceed the [Workers Free CPU allowance](https://developers.cloudflare.com/workers/platform/limits/). Local tests do not reproduce account CPU enforcement.
+- The server checks roles, queue assignments, hospital membership and report ownership. Session cookies use HttpOnly and SameSite Strict. Secure applies on the hosted service, with an exception for the desktop HTTP loopback address. Keep provider credentials and the owner setup key out of browser code, Git, release files and logs.
+- The hosted [rate limiter](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/) allows 600 API requests per minute per client IP at each Cloudflare location. The desktop has a per-process loopback ceiling of 600. Shared database counters allow 30 account or CAPTCHA actions and 180 other non-poll requests per minute per client. Clients behind one router may share these limits. Account lockouts still apply.
+- Queue changes and report uploads accept an `Idempotency-Key` of 16–100 letters, digits, underscores or hyphens. Retry with the same request bytes and key. A conflicting reuse returns 409. The latest 128 receipts per queue store digests. Replays return current authorized state. Bookings also have their own private token keys. Account and CAPTCHA actions are outside this retry mechanism.
+
+### Scaling and jobs
+
+Cloudflare routes requests to Worker instances backed by the same D1 database. Sessions, rate counters, revision checks, idempotency receipts and notification jobs survive instance changes. The desktop defaults to one server. Run `npm run start:cluster` for round-robin distribution across two processes on the same computer. `OPD_WORKERS` accepts 2–8. One process runs timers and backup maintenance. Keep SQLite and reports on one local disk. Writes to the same queue still serialize and the demo limits below still apply.
+
+Queue changes create notification jobs in the same transaction. The Worker starts processing through `waitUntil`, with a minute cron sweep. The desktop also checks every ten seconds. Consumers load visits in batches and atomically claim work before sending. Jobs over a minute old expire. Delivery is best effort. A crash after the claim or an ambiguous provider failure can lose an alert. Automatic retries after a send could duplicate a paid message, so keep the live queue visible. Three consecutive network, server or throttling failures open a local provider circuit for 30 seconds.
+
+### Optional server integrations
+
+Set these values through Worker secrets or the Node process environment. The local Wrangler preview reads `.dev.vars`. The desktop launcher uses the process environment. Neither integration needs to be enabled for bookings.
+
+| Server setting | Purpose |
+| --- | --- |
+| `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN` | HTTPS Redis REST endpoint and token. Only anonymous public directory data is cached. Keys include the origin, date and queue revisions. Entries expire after at most five seconds. Redis errors fall back to the database. |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, optional `OTEL_TOKEN` | Full HTTPS [OpenTelemetry HTTP/JSON traces URL](https://opentelemetry.io/docs/specs/otlp/) ending in `/v1/traces`, with optional bearer authentication. Sends route, method, status, timing and random trace identifiers. |
+| `OPD_ORIGIN` | HTTPS origin for release probes if Wrangler does not print a workers.dev URL. Set this on the deployment runner for a custom domain. |
+| `OPD_DATA_DIR` | Optional private desktop data folder, outside the public web directory. Defaults to `data/`. |
+
+### Monitoring, backups and releases
+
+API handlers have a ten-second deadline. The browser allows 12 seconds for ordinary calls and 30 seconds for reports. After a timeout, refresh to confirm the outcome before repeating a change. A write already in progress may have committed.
+
+Each `clinic_api` JSON log line includes a request ID (`traceId`), HTTP status, `durationMs` and the instance p95 over up to 256 calls. The response includes `X-Request-Id` and `Server-Timing`. For a combined desktop view use `node cluster.mjs | node scripts/latency.mjs`. The monitor reports p95 over the latest 1,000 input samples every ten seconds and flags values above `OPD_P95_MS` (default 1,000). In Workers Logs calculate the 95th percentile of `durationMs` across `clinic_api` events for the desired time window. Averaging instance percentiles gives an inaccurate aggregate.
+
+Desktop backup checks run at startup (after one minute on first installation) and hourly while running. One snapshot per UTC day is retained for the latest seven backup dates in `data/backups/`. Each includes a checked SQLite backup, referenced reports and previews, and private `push.json`. These are sensitive local copies on the same disk. Keep a protected off-device copy for disk failure. To test recovery, stop the desktop server, copy one snapshot into a fresh private folder, set `OPD_DATA_DIR` to that folder and start the server. Restoring a snapshot can revive old accounts and sessions. Review access before use.
+
+Hosted recovery relies on [D1 Time Travel](https://developers.cloudflare.com/d1/reference/time-travel/) for production D1 databases. Verify the available recovery window with `npx wrangler d1 time-travel info smartopd-db`. This does not include Worker secrets.
+
+`npm run deploy` records the previous Worker version and checks the new version header, home page, script, chunks and a public clinic read. After four failed checks it rolls the Worker back if the failed release is still active. A newer deployment or traffic split stops the rollback. The release command leaves D1 untouched. Older releases predating Argon2id cannot verify upgraded accounts. Keep a compatible version available and verify authentication separately.
 
 ## Demo boundaries
 

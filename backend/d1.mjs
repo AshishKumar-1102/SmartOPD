@@ -1,6 +1,8 @@
 import schema from "./schema.sql";
 import { ClinicError } from "../lib/clinic.ts";
 import { daysAhead } from "../lib/schedule.ts";
+import { tables, countHit, cleanLimits, versions, enqueue, pendingJobs,
+  claimJobs, readMany, auditPage, recordsPage } from "./operations.mjs";
 
 // A 4 MiB report exceeds D1's 2 MB row limit. Store 1 MiB parts in one
 // transaction. Base64 avoids expanding every byte into a JSON number in D1.
@@ -65,11 +67,37 @@ let initialized = false;
 
 export async function openStore(db) {
   if (!initialized) {
-    await db.batch([db.prepare(schema), db.prepare(reportsSchema)]);
+    await db.batch([schema, reportsSchema, ...tables].map(sql => db.prepare(sql)));
     initialized = true;
   }
 
   return {
+    async versions() {
+      return (await db.prepare(versions).all()).results;
+    },
+    async page(action, ...params) {
+      return (await db.prepare(action === "audit" ? auditPage : recordsPage).bind(...params).all()).results;
+    },
+    async countHit(bucket, window) {
+      return db.prepare(countHit).bind(bucket, window).first("hits");
+    },
+    async clean(window) {
+      await db.prepare(cleanLimits).bind(window).run();
+    },
+    async pendingJobs() {
+      return (await db.prepare(pendingJobs).all()).results;
+    },
+    async claimJobs(ids) {
+      const rows = await db.prepare(claimJobs).bind(JSON.stringify(ids)).all();
+      return rows.results.map(row => row.id);
+    },
+    async seedMany(rows) {
+      const insert = db.prepare("INSERT OR IGNORE INTO clinic_state(id,revision,value) VALUES (?,1,?)");
+      await db.batch(rows.map(row => insert.bind(row.id, row.value)));
+    },
+    async readMany(ids) {
+      return (await db.prepare(readMany).bind(JSON.stringify(ids)).all()).results;
+    },
     async list() {
       const rows = await db
         .prepare("SELECT * FROM clinic_state WHERE id GLOB 'q:*'")
@@ -88,7 +116,7 @@ export async function openStore(db) {
     async read(id) {
       return db.prepare("SELECT * FROM clinic_state WHERE id=?").bind(id).first();
     },
-    async commit(id, revision, value) {
+    async commit(id, revision, value, job) {
       const statement = revision
         ? db
             .prepare(
@@ -100,7 +128,12 @@ export async function openStore(db) {
               "INSERT OR IGNORE INTO clinic_state (id,revision,value) VALUES (?,1,?)",
             )
             .bind(id, value);
-      return (await statement.run()).meta.changes === 1;
+      if (!job) return (await statement.run()).meta.changes === 1;
+      const [, result] = await db.batch([
+        db.prepare(enqueue).bind(crypto.randomUUID(), Date.now(), job, id, revision),
+        statement,
+      ]);
+      return result.meta.changes === 1;
     },
     files: reports(db),
   };

@@ -353,7 +353,30 @@ export function PrevisitReports({ q }: { q: Summary }) {
   );
 }
 
-function ReportPreview({ file, blob, t }: { file: Report; blob: Blob; t: Tr }) {
+// The original is always retained byte-for-byte. A separate, small WebP
+// lets a doctor browse large photos without downloading every original.
+async function photoPreview(file: File) {
+  if (!["image/jpeg", "image/png"].includes(file.type) || file.size < 65536) return;
+  try {
+    const bitmap = await createImageBitmap(file);
+    const canvas = document.createElement("canvas");
+    try {
+      const scale = Math.min(1, 960 / Math.max(bitmap.width, bitmap.height));
+      canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+      canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+      const context = canvas.getContext("2d");
+      if (!context) return;
+      context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    } finally { bitmap.close(); }
+    const blob = await new Promise<Blob | null>(done => canvas.toBlob(done, "image/webp", 0.82));
+    if (blob?.type === "image/webp" && blob.size < file.size && blob.size <= 131072 &&
+        blob.size + file.size <= 4194304) return blob;
+  } catch { /* Older devices can still upload the original. */ }
+}
+
+function ReportPreview({ file, blob, t, original }: {
+  file: Report; blob: Blob; t: Tr; original: () => void;
+}) {
   const [url, setUrl] = useState("");
   React.useEffect(() => {
     const src = URL.createObjectURL(blob);
@@ -364,8 +387,12 @@ function ReportPreview({ file, blob, t }: { file: Report; blob: Blob; t: Tr }) {
   const pdf = file.mime === "application/pdf";
   return (
     <div className="report-preview">
-      {!pdf && <img src={url} alt={file.name} />}
-      <div className="row actions">
+      {!pdf && <img loading="lazy" decoding="async" src={url} alt={file.name} />}
+      {blob.type === "image/webp" ? (
+        <button type="button" className="text" onClick={original}>
+          {t("Preview only · Load original for details", "पूर्वावलोकन · मूल फ़ाइल देखें")}
+        </button>
+      ) : <div className="row actions">
         <a href={url} target="_blank" rel="noopener noreferrer">
           {pdf ? t("Open PDF", "PDF खोलें") : t("Full size", "पूरा आकार")}
         </a>
@@ -375,7 +402,7 @@ function ReportPreview({ file, blob, t }: { file: Report; blob: Blob; t: Tr }) {
         >
           <ArrowDownToLine /> {t("Download", "डाउनलोड करें")}
         </a>
-      </div>
+      </div>}
     </div>
   );
 }
@@ -394,10 +421,11 @@ export function Files({
   const [error, setError] = useState("");
   const [loading, setLoading] = useState("");
   const [preview, setPreview] = useState<{ id: string; blob: Blob }>();
-  async function view(file: Report) {
+  async function view(file: Report, original = false) {
     setError("");
     setPreview(undefined);
-    if (preview?.id === file.id) return;
+    if (!original && preview?.id === file.id) return;
+    const small = !original && file.preview;
     setLoading(file.id);
     try {
       const info =
@@ -408,6 +436,7 @@ export function Files({
             : { portal: "doctor", number: v.number, visitDate: v.visitDate };
       const r = await fetch("/api/clinic", {
         method: "POST",
+        signal: AbortSignal.timeout(30000),
         headers: { "content-type": "application/json", "x-opd": "1" },
         body: JSON.stringify({
           ...info,
@@ -415,11 +444,13 @@ export function Files({
           round: q.round,
           action: "download",
           file: file.id,
+          preview: !!small,
         }),
       });
       if (!r.ok) throw Error();
       const blob = await r.blob();
-      if (blob.type !== file.mime || blob.size !== file.size) throw Error();
+      if (blob.type !== (small ? "image/webp" : file.mime) ||
+          blob.size !== (small ? small.size : file.size)) throw Error();
       setPreview({ id: file.id, blob });
     } catch {
       setError(t("Report unavailable. Refresh your session.", "रिपोर्ट उपलब्ध नहीं है। पेज रीफ़्रेश करें।"));
@@ -446,8 +477,10 @@ export function Files({
                 : t("View", "देखें")}{" "}
             {f.name} · {Math.ceil(f.size / 1024)} KB
           </button>
+          {loading === f.id && f.mime !== "application/pdf" &&
+            <div className="image-skeleton" role="status" aria-label={t("Loading photo", "फ़ोटो लोड हो रही है")} />}
           {preview?.id === f.id && (
-            <ReportPreview file={f} blob={preview.blob} t={t} />
+            <ReportPreview file={f} blob={preview.blob} t={t} original={() => void view(f, true)} />
           )}
         </div>
       ))}
@@ -471,6 +504,7 @@ export function PatientCare({
     setPending(true);
     setMsg("");
     try {
+      const preview = await photoPreview(file);
       const meta = {
         action: "upload",
         portal: "patient",
@@ -478,15 +512,18 @@ export function PatientCare({
         code: q.code,
         round: q.round,
         name: file.name,
+        previewSize: preview?.size,
       };
       const response = await fetch("/api/clinic", {
         method: "POST",
+        signal: AbortSignal.timeout(30000),
         headers: {
           "x-opd": "1",
+          "Idempotency-Key": crypto.randomUUID(),
           "content-type": "application/octet-stream",
           "x-opd-file": encodeURIComponent(JSON.stringify(meta)),
         },
-        body: file,
+        body: preview ? new Blob([file, preview]) : file,
       });
       if (!response.ok) {
         const json = (await response.json()) as { error?: string };

@@ -55,7 +55,8 @@ async function attach(
     if (!doc) continue;
     const res = await fetch("/api/clinic", {
       method: "POST",
-      headers: { "x-opd": "1", "content-type": "application/json" },
+      signal: AbortSignal.timeout(12000),
+      headers: { "x-opd": "1", "content-type": "application/json", "Idempotency-Key": crypto.randomUUID() },
       body: JSON.stringify({
         action: "alerts",
         portal: "patient",
