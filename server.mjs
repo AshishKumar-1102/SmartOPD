@@ -8,7 +8,8 @@ import { promisify } from "node:util";
 import { generateKeyPairSync } from "node:crypto";
 import { writeFileSync, existsSync } from "node:fs";
 import { readFile, writeFile, rm, stat } from "node:fs/promises";
-import { handleClinic, tick, whatsappConfig, drainJobs } from "./backend/clinic.mjs";
+import { handleClinic, tick, whatsappConfig, drainJobs,
+  googleCallback, googleCallbackPath, googleConfig } from "./backend/clinic.mjs";
 import { openStore } from "./backend/sqlite.mjs";
 import { dailyBackup } from "./backend/backups.mjs";
 import { directoryCache } from "./backend/services.mjs";
@@ -60,6 +61,7 @@ store.config = {
   RESEND_API_KEY: process.env.RESEND_API_KEY,
   RESEND_FROM: process.env.RESEND_FROM,
   whatsapp: whatsappConfig(process.env),
+  google: googleConfig(process.env),
 };
 store.client = "loopback";
 store.defer = task => void task.catch(() => console.error('{"event":"task_failed"}'));
@@ -115,6 +117,7 @@ const assets = new Map([
   ["/app.css", "text/css; charset=utf-8"],
   ["/favicon.svg", "image/svg+xml"],
   ["/alerts.js", "text/javascript; charset=utf-8"],
+  ["/google-callback.js", "text/javascript; charset=utf-8"],
   ["/lora.woff", "font/woff"],
   ["/lora-license.txt", "text/plain"],
   ["/inter.woff2", "font/woff2"],
@@ -162,6 +165,12 @@ const server = createServer({ requestTimeout: 30000, headersTimeout: 10000 }, as
   );
   try {
     const url = new URL(req.url, "http://" + host);
+    if (url.pathname === googleCallbackPath && req.method === "GET") {
+      const response = googleCallback();
+      res.writeHead(response.status, Object.fromEntries(response.headers));
+      res.end(await response.text());
+      return;
+    }
     if (url.pathname === "/api/clinic" && req.method === "POST") {
       let size = 0;
       const chunks = [];

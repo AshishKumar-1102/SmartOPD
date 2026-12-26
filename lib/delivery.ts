@@ -3,10 +3,12 @@ import {
   type PushSubscription,
 } from "@block65/webcrypto-web-push";
 import type { Queue, Visit, Store } from "./clinic";
+import type { googleConfig } from "./google.ts";
 import { waitingTurn } from "./turn.ts";
 import { providerFetch } from "../backend/services.mjs";
 export type Subscription = PushSubscription;
 export type Settings = {
+  google?: ReturnType<typeof googleConfig>;
   VAPID_PUBLIC?: string;
   VAPID_PRIVATE?: string;
   RESEND_API_KEY?: string;

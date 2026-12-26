@@ -1,6 +1,8 @@
 import { lastDate, slots, slotCapacity, startTime } from "./schedule.ts";
 import { issue, verify } from "./captcha.ts";
 import { passwordHash, verifyHash, timingSafeEqual } from "#password";
+import { authorizeGoogle, exchangeGoogle, redirectClient, webClientId } from "./google.ts";
+export { googleCallback, googleCallbackPath, googleConfig } from "./google.ts";
 import {
   deliver,
   deliveryJob,
@@ -196,7 +198,8 @@ export type Snapshot = {
   patients?: Profile[];
   legacy: boolean;
   googleClient: string;
-  challenge?: string;
+  googleManaged?: boolean;
+  googleRedirect?: boolean;
 };
 export class ClinicError extends Error {
   status: number;
@@ -480,7 +483,10 @@ type Account = {
 type Directory = {
   accounts: Account[];
   googleClient: string;
-  challenges: { hash: string; role: Role; until: number }[];
+  challenges: {
+    hash: string; role: Role; until: number;
+    oauth?: { state: string; redirect: string; client: string; session?: string };
+  }[];
 };
 export type Profile = Pick<
   Account,
@@ -678,9 +684,18 @@ async function access(
     digest(role === "admin" ? raw + ":" + String(data.adminKey) : raw);
   const hash = session ? await sessionHash(session) : "";
   const isGoogle = action === "google" || action === "link-google";
+  const managed = store.config?.google;
+  const redirect = redirectClient(managed, new URL(req.url).origin);
+  const team = role === "doctor" || role === "staff";
+  const codeFlow = data.flow === "redirect" && (action === "challenge" || isGoogle);
+  if (codeFlow && (!team || !redirect))
+    throw new ClinicError("Google OAuth is unavailable at this address.", 403);
+  // A concurrent directory write can force a retry. A Google code is single-use.
+  let exchanged: string | undefined;
   for (let attempt = 0; attempt < 8; attempt++) {
     const row = await store.read("staff");
     const dir = directory(row?.value);
+    const googleClient = managed?.client ?? dir.googleClient;
     const now = Date.now();
     let user = dir.accounts.find(
       (u) =>
@@ -695,33 +710,56 @@ async function access(
     const commit = () =>
       store.commit("staff", row?.revision || 0, JSON.stringify(dir));
     let challenge: string | undefined;
+    let authorizationUrl: string | undefined;
     if (operations.has(action)) {
       dir.challenges = dir.challenges.filter((c) => c.until > now);
       let login: Account | undefined;
       if (action === "challenge") {
-        if (!dir.googleClient)
+        if (!googleClient)
           throw new ClinicError(
             "Ask the administrator to configure Google sign-in.",
             409,
           );
-        const token = secret();
-        challenge = await digest(token);
         dir.challenges = dir.challenges.slice(-59);
-        dir.challenges.push({ role, hash: challenge, until: now + 600000 });
-        setCookie(cookieName + "_challenge", token, 600);
+        if (codeFlow && redirect) {
+          const link = data.link === true;
+          if (link && !user) throw new ClinicError("Sign in first to link Google.", 401);
+          const verifier = secret() + secret();
+          const nonce = await digest("nonce:" + verifier);
+          const state = role + "." + (link ? "link-google" : "google") + "." + secret();
+          authorizationUrl = await authorizeGoogle(redirect, verifier, nonce, state);
+          dir.challenges.push({
+            role, hash: nonce, until: now + 600000,
+            oauth: { state, redirect: redirect.redirect, client: googleClient, session: link ? hash : undefined },
+          });
+          setCookie(cookieName + "_oauth", verifier, 600);
+        } else {
+          const token = secret();
+          challenge = await digest(token);
+          dir.challenges.push({ role, hash: challenge, until: now + 600000 });
+          setCookie(cookieName + "_challenge", token, 600);
+        }
       } else if (isGoogle) {
-        const token = readCookie(cookieName + "_challenge"),
-          proof = await digest(token);
-        if (
-          !token ||
-          !dir.googleClient ||
-          !dir.challenges.some((c) => c.hash === proof && c.role === role) ||
-          typeof data.credential !== "string"
-        )
+        const token = readCookie(cookieName + (codeFlow ? "_oauth" : "_challenge"));
+        const proof = await digest(codeFlow ? "nonce:" + token : token);
+        const attempt = dir.challenges.find(c => c.hash === proof && c.role === role);
+        if (!token || !googleClient || !attempt || !!attempt.oauth !== codeFlow)
+          throw new ClinicError("Please reopen Google sign-in.", 401);
+        if (codeFlow) {
+          const saved = attempt.oauth;
+          if (!redirect || !saved || saved.client !== googleClient ||
+              saved.redirect !== redirect.redirect || saved.state !== data.state ||
+              !saved.state.startsWith(role + "." + action + ".") ||
+              typeof data.code !== "string" || !data.code || data.code.length > 4096 ||
+              (action === "link-google" && (!user || saved.session !== hash)))
+            throw new ClinicError("Google sign-in expired. Start again from your portal.", 401);
+        } else if (typeof data.credential !== "string")
           throw new ClinicError("Please reopen Google sign-in.", 401);
         let google;
         try {
-          google = await googleProof(data.credential, dir.googleClient, proof);
+          if (codeFlow && redirect)
+            exchanged ??= await exchangeGoogle(redirect, token, data.code as string);
+          google = await googleProof(exchanged ?? (data.credential as string), googleClient, proof);
         } catch {
           throw new ClinicError(
             "Google could not verify this sign-in. Check the client ID and try again.",
@@ -776,13 +814,10 @@ async function access(
             403,
           );
         if (action === "google-client") {
+          if (managed)
+            throw new ClinicError("This OAuth client is managed by the server.", 409);
           const client = String(data.clientId || "").trim();
-          if (
-            client &&
-            !/^[0-9]{4,25}-[a-zA-Z0-9_-]{5,150}\.apps\.googleusercontent\.com$/.test(
-              client,
-            )
-          )
+          if (client && !webClientId.test(client))
             throw new ClinicError(
               "Use a Google Web application client ID, never a client secret.",
             );
@@ -977,7 +1012,10 @@ async function access(
       user,
       setup: !dir.accounts.some((a) => a.admin),
       legacy: !!admin && !admin.email,
-      googleClient: dir.googleClient,
+      googleClient: managed?.client ?? dir.googleClient,
+      googleManaged: !!managed,
+      googleRedirect: !!redirect && (team || role === "admin"),
+      authorizationUrl,
       challenge,
       patients: user?.admin
         ? dir.accounts.filter((a) => a.role === "patient").map(profile)
@@ -1780,7 +1818,7 @@ function snapshot(
   session: Awaited<ReturnType<typeof access>>,
   compact = false,
 ): Snapshot {
-  const { role, user, setup, legacy, googleClient, members, challenge } =
+  const { role, user, setup, legacy, googleClient, members } =
     session;
   const admin = user?.role === "admin" && user.admin === true;
   const staff = user?.role === "staff";
@@ -1912,9 +1950,10 @@ function snapshot(
     me: user && !user.id.startsWith("device-") ? profile(user) : undefined,
     legacy,
     googleClient,
+    googleManaged: session.googleManaged,
+    googleRedirect: session.googleRedirect,
     members,
     patients: session.patients,
-    challenge,
   };
 }
 const MAX_UPLOAD = 4 * 1024 * 1024;
@@ -2127,6 +2166,11 @@ export async function handleClinic(
         403,
       );
     const session = await access(req, headers, store, data, local);
+    if (session.authorizationUrl) return send({ authorizationUrl: session.authorizationUrl });
+    if (action === "challenge")
+      return send({ challenge: session.challenge, googleClient: session.googleClient });
+    if (data.flow === "redirect" && (action === "google" || action === "link-google"))
+      return send({ ok: true });
     if (action === "audit" || action === "records") {
       const user = session.user;
       if (!user || !((action === "audit" && user.role === "staff") ||

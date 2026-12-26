@@ -63,11 +63,31 @@ To upgrade an earlier local installation, stop the server first. Back up its ent
 
 ## Google sign-in
 
-For Google sign-in, authorize the exact origin in your Google Web client, including the Cloudflare URL for a hosted installation. Use the same address in all tabs for shared sessions. Google sign-in is optional. Approved doctors and staff must sign in with email and password first. Administration always requires password and CAPTCHA. Open **Account settings**, connect the matching Google account and then use **Continue with Google** on later visits.
+Approved doctors and staff sign in with their email and password once. In **Account settings**, connect the Google account with the same email. On later visits, select **Already registered? Sign in → Continue with Google**. Each portal requires its own link. Administration always requires a password and CAPTCHA.
 
-For a different port or your own Google project, add the exact origin under **Authorized JavaScript origins** in the [Google Cloud Console](https://console.cloud.google.com/auth/clients) Web client. In the administrator account open **Registrations → Google settings**. Enter only the public client ID. Leave it empty to disable Google sign-in. Never paste a secret. The server checks the signature, issuer, audience, expiry, verified email and a one-use challenge before starting a session.
+### Fix Google error 400 `origin_mismatch`
 
-Email/password accounts use the email as a login name. The app does not send verification or reset emails. The local database and hosted site have separate accounts and visits. A personal Google account only connects to the portal where you link it.
+The default button uses Google Identity Services. Both portals on the hosted site share one OAuth 2.0 Web client. Google checks the address against its own settings. Publishing code to GitHub cannot update those settings.
+
+1. Open [Google Auth Platform → Clients](https://console.cloud.google.com/auth/clients?project=smartopd-518406) as the project owner. Choose the **Web application** client beginning with `578421588599-e55a`. For a custom deployment, check the client ID shown under **Google says “Access blocked”?** in the sign-in screen.
+2. Under **Authorized JavaScript origins**, add `https://smartopd.ashishkumarone8.workers.dev` and save. Keep existing entries. Omit the trailing slash and portal fragments such as `#doctor` and `#staff`. For another host or local port, use **Copy address** in the portal to get its exact origin. See [Google's setup guide](https://developers.google.com/identity/gsi/web/guides/get-google-api-clientid).
+3. Allow the change to propagate, reopen the portal and try again. Email and password sign-in remains available.
+
+To use your own Web client, open **Administration → Registrations → Google settings** and enter only its public client ID. An empty value disables the button. Setting `GOOGLE_CLIENT_ID` on the server overrides that field. The default button requires no client secret.
+
+### Optional OAuth 2.0 authorization code flow
+
+For full-page sign-in, register `https://smartopd.ashishkumarone8.workers.dev/api/oauth/google/callback` under **Authorized redirect URIs** on the Web client. On a different host, replace just the origin. Configure these settings together on the Worker or Node server.
+
+| Server setting | Value |
+| --- | --- |
+| `GOOGLE_CLIENT_ID` | Public Web application client ID |
+| `GOOGLE_CLIENT_SECRET` | Matching secret in Cloudflare Worker secrets or the server environment. Keep it out of Git, browser code and the administration form. |
+| `GOOGLE_OAUTH_ORIGIN` | Exact HTTPS origin, e.g. `https://smartopd.ashishkumarone8.workers.dev`. Local testing also supports HTTP on localhost and 127.0.0.1 with the port. |
+
+The redirect flow activates for Doctor and Staff on the configured origin. It uses a short-lived browser cookie, state, a nonce and PKCE. The server exchanges the code and verifies Google's signature, issuer, audience, expiry, nonce and verified email. Google sign-in never approves a new team member. Register the JavaScript origin for any site still using the default button.
+
+Email/password accounts use the email as a login name. The app does not send verification or reset emails. The local database and hosted site have separate accounts and visits.
 
 ## Clinic workflows
 

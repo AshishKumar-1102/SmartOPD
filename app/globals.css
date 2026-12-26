@@ -2478,6 +2478,32 @@ footer.container {
 .google-unset {
   text-align: center;
 }
+.google-help {
+  margin: 14px 0;
+  font-size: 0.875rem;
+  text-align: left;
+}
+.google-help summary {
+  color: var(--brand);
+  cursor: pointer;
+  font-weight: 580;
+}
+.google-help[open] summary { margin-bottom: 8px; }
+.google-address {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  margin-top: 12px;
+  padding: 14px;
+  background: var(--pale);
+  border-radius: 12px;
+}
+.google-address code {
+  overflow-wrap: anywhere;
+  user-select: all;
+  font-size: 0.82rem;
+}
+.google-address .text { justify-self: start; }
 .change-password {
   margin: 21px 0;
 }

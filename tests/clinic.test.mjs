@@ -1,9 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { randomUUID, generateKeyPairSync, sign } from "node:crypto";
+import { randomUUID, generateKeyPairSync, sign, createHash } from "node:crypto";
 import { turn } from "../lib/turn.ts";
 import { openStore } from "../backend/sqlite.mjs";
-import { handleClinic, today, googleProof, whatsappConfig } from "../backend/clinic.mjs";
+import { handleClinic, today, googleProof, googleConfig, whatsappConfig } from "../backend/clinic.mjs";
 
 // Deterministic entropy for the six test digits only. The application has no bypass.
 const randomValues = globalThis.crypto.getRandomValues.bind(globalThis.crypto);
@@ -491,20 +491,23 @@ test("A real queue transition triggers three, two, next, then called and clears"
   assert.equal(await status(), null);
 });
 
-test("Google sign-in checks signed claims, rejects replay and requires staff to link from a password session", async (t) => {
-  const { store, setup } = harness();
-  await setup();
-  const patient = actor(store, "patient"),
-    doctor = actor(store, "doctor"),
-    staff = actor(store, "staff");
-  const { publicKey, privateKey } = generateKeyPairSync("rsa", {
-    modulusLength: 2048,
+// Use the same test key across requests, as the verifier caches Google's keys.
+const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+function mockGoogle(t, tokenEndpoint) {
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (tokenEndpoint && String(url) === "https://oauth2.googleapis.com/token")
+      return tokenEndpoint(options);
+    assert.equal(String(url), "https://www.googleapis.com/oauth2/v3/certs");
+    return Response.json({
+      keys: [{ ...publicKey.export({ format: "jwk" }), kid: "fixture", alg: "RS256", use: "sig" }],
+    });
   });
+}
+function googleSigner({ challenge, googleClient }) {
   const encode = (obj) =>
     Buffer.from(JSON.stringify(obj)).toString("base64url");
-  const { challenge, googleClient } = await patient("challenge");
   const now = Math.floor(Date.now() / 1000);
-  const signed = (changes = {}) => {
+  return (changes = {}) => {
     const header = encode({ alg: "RS256", kid: "fixture" });
     const claims = encode({
       iss: "https://accounts.google.com",
@@ -524,12 +527,21 @@ test("Google sign-in checks signed claims, rejects replay and requires staff to 
       sign("sha256", Buffer.from(message), privateKey).toString("base64url")
     );
   };
+}
+test("Google sign-in checks signed claims, rejects replay and requires staff to link from a password session", async (t) => {
+  const { store, setup } = harness();
+  await setup();
+  const patient = actor(store, "patient"),
+    doctor = actor(store, "doctor"),
+    staff = actor(store, "staff");
+  const { challenge, googleClient } = await patient("challenge");
+  const signed = googleSigner({ challenge, googleClient });
   for (const change of [
     { nonce: "wrong" },
     { aud: "different" },
     { email_verified: false },
     { iss: "https://example.org" },
-    { exp: now - 30 },
+    { exp: Math.floor(Date.now() / 1000) - 30 },
   ])
     await assert.rejects(() =>
       googleProof(
@@ -539,19 +551,7 @@ test("Google sign-in checks signed claims, rejects replay and requires staff to 
         async () => publicKey,
       ),
     );
-  t.mock.method(globalThis, "fetch", async (url) => {
-    assert.equal(String(url), "https://www.googleapis.com/oauth2/v3/certs");
-    return Response.json({
-      keys: [
-        {
-          ...publicKey.export({ format: "jwk" }),
-          kid: "fixture",
-          alg: "RS256",
-          use: "sig",
-        },
-      ],
-    });
-  });
+  mockGoogle(t);
   const google = await patient("google", { credential: signed() });
   assert.equal(google.me.role, "patient");
   assert.ok(google.me.linked);
@@ -589,6 +589,111 @@ test("Google sign-in checks signed claims, rejects replay and requires staff to 
   assert.equal((await link("google", admin.email)).me.role, "staff");
   await staff("google", { credential: "invalid" }, 401);
 });
+
+const webClient = "12345-clinic.apps.googleusercontent.com";
+const googleEnv = {
+  GOOGLE_CLIENT_ID: webClient, GOOGLE_CLIENT_SECRET: "test-secret-only",
+  GOOGLE_OAUTH_ORIGIN: "https://example.test",
+};
+test("Google settings use the current Web client and never expose a private credential", async () => {
+  const { setup, api, store } = harness();
+  await setup();
+  assert.equal(googleConfig({}), undefined);
+  const changed = await api("google-client", { clientId: webClient }, true);
+  assert.equal(changed.googleClient, webClient);
+  const staff = actor(store, "staff");
+  const popup = await staff("challenge");
+  assert.deepEqual(Object.keys(popup).sort(), ["challenge", "googleClient"]);
+  assert.equal(popup.googleClient, webClient);
+  for (const env of [
+    { GOOGLE_CLIENT_ID: webClient },
+    { ...googleEnv, GOOGLE_OAUTH_ORIGIN: "https://other.test" },
+    { ...googleEnv, GOOGLE_CLIENT_ID: googleEnv.GOOGLE_CLIENT_SECRET },
+  ]) {
+    store.config = { google: googleConfig(env) };
+    const info = await staff();
+    assert.equal(info.googleManaged, true);
+    assert.equal(info.googleRedirect, false);
+    assert.doesNotMatch(JSON.stringify(info), /test-secret-only/);
+    await staff("challenge", { flow: "redirect" }, 403);
+    await api("google-client", { clientId: "" }, true, 409);
+  }
+  store.config = { google: googleConfig(googleEnv) };
+  for (const role of ["patient", "admin"])
+    await actor(store, role)("challenge", { flow: "redirect" }, 403);
+});
+
+for (const role of ["doctor", "staff"]) {
+  test(role + " OAuth 2.0 binds the code to its browser, account, purpose and portal", async t => {
+    const { setup, api, store } = harness();
+    const q = await setup(), member = account();
+    await api("add-member", { ...member, kind: role, assigned: q.code, hospital: q.hospital }, true);
+    store.config = { google: googleConfig(googleEnv) };
+    const cookies = new Map(), portal = actor(store, role, cookies);
+    const info = await portal();
+    assert.equal(info.googleRedirect, true);
+    assert.equal(info.googleClient, webClient);
+    assert.doesNotMatch(JSON.stringify(info), /test-secret-only/);
+    const flow = "redirect", redirect = "https://example.test/api/oauth/google/callback";
+    const issued = new Map(), exchanges = [];
+    const begin = async link => {
+      const { authorizationUrl } = await portal("challenge", { flow, link });
+      const url = new URL(authorizationUrl), params = url.searchParams;
+      assert.equal(url.origin + url.pathname, "https://accounts.google.com/o/oauth2/v2/auth");
+      assert.doesNotMatch(authorizationUrl, /test-secret-only|code_verifier/);
+      assert.equal(params.get("client_id"), webClient);
+      assert.equal(params.get("redirect_uri"), redirect);
+      assert.equal(params.get("scope"), "openid email");
+      assert.equal(params.get("response_type"), "code");
+      assert.equal(params.get("code_challenge_method"), "S256");
+      assert.match(params.get("nonce"), /^[0-9a-f]{64}$/);
+      const code = randomUUID(), state = params.get("state");
+      issued.set(code, params);
+      return { code, state, flow };
+    };
+    mockGoogle(t, ({ body, method, redirect }) => {
+      exchanges.push({ params: Object.fromEntries(body), method, redirect });
+      const params = issued.get(body.get("code"));
+      const signed = googleSigner({ challenge: params.get("nonce"), googleClient: webClient });
+      return Response.json({ id_token: signed({ email: member.email }) });
+    });
+    await portal("challenge", { flow, link: true }, 401);
+    await portal("google", await begin(false), 409);
+    assert.equal((await portal()).me, undefined);
+    await portal("login", member);
+    const link = await begin(true);
+    await portal("google", link, 401);
+    await portal("link-google", { ...link, state: link.state + "a" }, 401);
+    await portal("logout");
+    await portal("login", member);
+    await portal("link-google", link, 401);
+    assert.equal(exchanges.length, 1);
+    assert.deepEqual(await portal("link-google", await begin(true)), { ok: true });
+    assert.ok((await portal()).me.linked);
+    await portal("logout");
+    const login = await begin(false);
+    await actor(store, role)("google", login, 401);
+    await actor(store, role === "doctor" ? "staff" : "doctor", cookies)("google", login, 401);
+    assert.equal(exchanges.length, 2);
+    // Simulate a concurrent update while Google verifies the authorization code.
+    const commit = store.commit;
+    store.commit = async () => { store.commit = commit; return false; };
+    assert.deepEqual(await portal("google", login), { ok: true });
+    assert.equal((await portal()).me.role, role);
+    await portal("google", login, 401);
+    assert.equal(exchanges.length, 3);
+    for (const { params, method, redirect: policy } of exchanges) {
+      assert.equal(method, "POST");
+      assert.equal(policy, "manual");
+      assert.equal(params.client_id, webClient);
+      assert.equal(params.client_secret, googleEnv.GOOGLE_CLIENT_SECRET);
+      assert.equal(params.grant_type, "authorization_code");
+      assert.equal(params.redirect_uri, redirect);
+      assert.equal(createHash("sha256").update(params.code_verifier).digest("base64url"),
+        issued.get(params.code).get("code_challenge"));
+    }
+  });
+}
 
 test("Existing password-only administrator must authenticate to attach an email. Password changes revoke older sessions", async () => {
   const { store, setup, rows, password } = harness();

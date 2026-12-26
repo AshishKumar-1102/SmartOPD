@@ -4,6 +4,8 @@
   Cache-Control: no-cache
 /app.css
   Cache-Control: no-cache
+/google-callback.js
+  Cache-Control: no-cache
 /*
   X-Content-Type-Options: nosniff
   Referrer-Policy: strict-origin-when-cross-origin

@@ -174,6 +174,115 @@ function submit(password, encoded) {
 var passwordHash = (password) => submit(password);
 var verifyHash = (encoded, password) => submit(password, encoded);
 
+// backend/services.mjs
+var breakers = /* @__PURE__ */ new Map();
+async function protectedCall(service, run) {
+  let state = breakers.get(service);
+  if (!state) {
+    state = { failures: 0, until: 0, probing: false };
+    breakers.set(service, state);
+  }
+  if (state.until > Date.now() || state.probing) throw Error("Circuit open");
+  if (state.until) state.probing = true;
+  try {
+    const result = await run();
+    state.failures = state.until = 0;
+    return result;
+  } catch (error) {
+    if (++state.failures >= 3) {
+      state.until = Date.now() + 3e4;
+      console.warn(JSON.stringify({ event: "circuit_open", service }));
+    }
+    throw error;
+  } finally {
+    state.probing = false;
+  }
+}
+function providerFetch(service, url, init) {
+  return protectedCall(service, async () => {
+    const response = await fetch(url, init);
+    if (response.status === 429 || response.status >= 500)
+      throw Error("Provider unavailable");
+    return response;
+  });
+}
+
+// lib/google.ts
+var googleCallbackPath = "/api/oauth/google/callback";
+var webClientId = /^[0-9]{4,25}-[a-zA-Z0-9_-]{5,150}\.apps\.googleusercontent\.com$/;
+function googleConfig(env) {
+  const client = env.GOOGLE_CLIENT_ID?.trim();
+  const secret2 = env.GOOGLE_CLIENT_SECRET?.trim();
+  const origin = env.GOOGLE_OAUTH_ORIGIN?.trim();
+  if (!client && !secret2 && !origin) return;
+  if (!client || !webClientId.test(client)) return { client: "" };
+  return { client, secret: secret2, origin };
+}
+function redirectClient(config, origin) {
+  if (!config?.client || !config.secret || config.origin !== origin) return;
+  const url = new URL(origin);
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && ["localhost", "127.0.0.1"].includes(url.hostname))) return;
+  return {
+    client: config.client,
+    secret: config.secret,
+    redirect: origin + googleCallbackPath
+  };
+}
+async function authorizeGoogle(cfg, verifier, nonce, state) {
+  const sha = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
+  const challenge = btoa(String.fromCharCode(...new Uint8Array(sha))).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+  const url = new URL("https://accounts.google.com/o/oauth2/v2/auth");
+  url.search = new URLSearchParams({
+    client_id: cfg.client,
+    redirect_uri: cfg.redirect,
+    response_type: "code",
+    scope: "openid email",
+    prompt: "select_account",
+    state,
+    nonce,
+    code_challenge: challenge,
+    code_challenge_method: "S256"
+  }).toString();
+  return url.href;
+}
+async function exchangeGoogle(cfg, verifier, code) {
+  const response = await providerFetch("google", "https://oauth2.googleapis.com/token", {
+    // Workers supports manual mode. Any redirect fails response.ok below.
+    method: "POST",
+    redirect: "manual",
+    signal: AbortSignal.timeout(4500),
+    body: new URLSearchParams({
+      client_id: cfg.client,
+      client_secret: cfg.secret,
+      redirect_uri: cfg.redirect,
+      grant_type: "authorization_code",
+      code_verifier: verifier,
+      code
+    })
+  });
+  if (!response.ok) throw Error("Google authorization failed");
+  const { id_token } = await response.json();
+  if (!id_token) throw Error("Google ID token missing");
+  return id_token;
+}
+function googleCallback() {
+  return new Response(`<!doctype html><html lang="en"><head>
+    <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>Google sign-in \xB7 SmartOPD</title><link rel="stylesheet" href="/app.css">
+    <script src="/google-callback.js" defer></script></head>
+    <body><main class="container sign-in"><h1>SmartOPD</h1>
+    <p id="result" role="status">Completing Google sign-in\u2026</p>
+    <a class="text" href="/">Return to SmartOPD</a></main></body></html>`, {
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "private, no-store",
+      "Referrer-Policy": "no-referrer",
+      "X-Content-Type-Options": "nosniff",
+      "Content-Security-Policy": "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'none'"
+    }
+  });
+}
+
 // node_modules/uint8array-extras/index.js
 var objectToString = Object.prototype.toString;
 var uint8ArrayStringified = "[object Uint8Array]";
@@ -483,39 +592,6 @@ function waitingTurn(index, serving) {
   if (ahead === 2) return "two";
   if (ahead === 3) return "three";
   return null;
-}
-
-// backend/services.mjs
-var breakers = /* @__PURE__ */ new Map();
-async function protectedCall(service, run) {
-  let state = breakers.get(service);
-  if (!state) {
-    state = { failures: 0, until: 0, probing: false };
-    breakers.set(service, state);
-  }
-  if (state.until > Date.now() || state.probing) throw Error("Circuit open");
-  if (state.until) state.probing = true;
-  try {
-    const result = await run();
-    state.failures = state.until = 0;
-    return result;
-  } catch (error) {
-    if (++state.failures >= 3) {
-      state.until = Date.now() + 3e4;
-      console.warn(JSON.stringify({ event: "circuit_open", service }));
-    }
-    throw error;
-  } finally {
-    state.probing = false;
-  }
-}
-function providerFetch(service, url, init) {
-  return protectedCall(service, async () => {
-    const response = await fetch(url, init);
-    if (response.status === 429 || response.status >= 500)
-      throw Error("Provider unavailable");
-    return response;
-  });
 }
 
 // lib/delivery.ts
@@ -1846,9 +1922,17 @@ async function access(req, headers, store, data, local) {
   const sessionHash = (raw) => digest(role === "admin" ? raw + ":" + String(data.adminKey) : raw);
   const hash2 = session ? await sessionHash(session) : "";
   const isGoogle = action === "google" || action === "link-google";
+  const managed = store.config?.google;
+  const redirect = redirectClient(managed, new URL(req.url).origin);
+  const team = role === "doctor" || role === "staff";
+  const codeFlow = data.flow === "redirect" && (action === "challenge" || isGoogle);
+  if (codeFlow && (!team || !redirect))
+    throw new ClinicError("Google OAuth is unavailable at this address.", 403);
+  let exchanged;
   for (let attempt = 0; attempt < 8; attempt++) {
     const row = await store.read("staff");
     const dir = directory(row?.value);
+    const googleClient = managed?.client ?? dir.googleClient;
     const now = Date.now();
     let user = dir.accounts.find(
       (u) => u.role === role && (role !== "admin" || u.admin && validKey(data.adminKey)) && !u.pending && u.sessions.some((s) => s.hash === hash2 && s.until > now)
@@ -1857,27 +1941,54 @@ async function access(req, headers, store, data, local) {
     const same = (email) => dir.accounts.find((a) => a.email === email && a.role === role);
     const commit = () => store.commit("staff", row?.revision || 0, JSON.stringify(dir));
     let challenge;
+    let authorizationUrl;
     if (operations.has(action)) {
       dir.challenges = dir.challenges.filter((c) => c.until > now);
       let login;
       if (action === "challenge") {
-        if (!dir.googleClient)
+        if (!googleClient)
           throw new ClinicError(
             "Ask the administrator to configure Google sign-in.",
             409
           );
-        const token = secret();
-        challenge = await digest(token);
         dir.challenges = dir.challenges.slice(-59);
-        dir.challenges.push({ role, hash: challenge, until: now + 6e5 });
-        setCookie(cookieName + "_challenge", token, 600);
+        if (codeFlow && redirect) {
+          const link = data.link === true;
+          if (link && !user) throw new ClinicError("Sign in first to link Google.", 401);
+          const verifier = secret() + secret();
+          const nonce = await digest("nonce:" + verifier);
+          const state = role + "." + (link ? "link-google" : "google") + "." + secret();
+          authorizationUrl = await authorizeGoogle(redirect, verifier, nonce, state);
+          dir.challenges.push({
+            role,
+            hash: nonce,
+            until: now + 6e5,
+            oauth: { state, redirect: redirect.redirect, client: googleClient, session: link ? hash2 : void 0 }
+          });
+          setCookie(cookieName + "_oauth", verifier, 600);
+        } else {
+          const token = secret();
+          challenge = await digest(token);
+          dir.challenges.push({ role, hash: challenge, until: now + 6e5 });
+          setCookie(cookieName + "_challenge", token, 600);
+        }
       } else if (isGoogle) {
-        const token = readCookie(cookieName + "_challenge"), proof = await digest(token);
-        if (!token || !dir.googleClient || !dir.challenges.some((c) => c.hash === proof && c.role === role) || typeof data.credential !== "string")
+        const token = readCookie(cookieName + (codeFlow ? "_oauth" : "_challenge"));
+        const proof = await digest(codeFlow ? "nonce:" + token : token);
+        const attempt2 = dir.challenges.find((c) => c.hash === proof && c.role === role);
+        if (!token || !googleClient || !attempt2 || !!attempt2.oauth !== codeFlow)
+          throw new ClinicError("Please reopen Google sign-in.", 401);
+        if (codeFlow) {
+          const saved = attempt2.oauth;
+          if (!redirect || !saved || saved.client !== googleClient || saved.redirect !== redirect.redirect || saved.state !== data.state || !saved.state.startsWith(role + "." + action + ".") || typeof data.code !== "string" || !data.code || data.code.length > 4096 || action === "link-google" && (!user || saved.session !== hash2))
+            throw new ClinicError("Google sign-in expired. Start again from your portal.", 401);
+        } else if (typeof data.credential !== "string")
           throw new ClinicError("Please reopen Google sign-in.", 401);
         let google;
         try {
-          google = await googleProof(data.credential, dir.googleClient, proof);
+          if (codeFlow && redirect)
+            exchanged ??= await exchangeGoogle(redirect, token, data.code);
+          google = await googleProof(exchanged ?? data.credential, googleClient, proof);
         } catch {
           throw new ClinicError(
             "Google could not verify this sign-in. Check the client ID and try again.",
@@ -1921,10 +2032,10 @@ async function access(req, headers, store, data, local) {
             403
           );
         if (action === "google-client") {
+          if (managed)
+            throw new ClinicError("This OAuth client is managed by the server.", 409);
           const client = String(data.clientId || "").trim();
-          if (client && !/^[0-9]{4,25}-[a-zA-Z0-9_-]{5,150}\.apps\.googleusercontent\.com$/.test(
-            client
-          ))
+          if (client && !webClientId.test(client))
             throw new ClinicError(
               "Use a Google Web application client ID, never a client secret."
             );
@@ -2090,7 +2201,10 @@ async function access(req, headers, store, data, local) {
       user,
       setup: !dir.accounts.some((a) => a.admin),
       legacy: !!admin && !admin.email,
-      googleClient: dir.googleClient,
+      googleClient: managed?.client ?? dir.googleClient,
+      googleManaged: !!managed,
+      googleRedirect: !!redirect && (team || role === "admin"),
+      authorizationUrl,
       challenge,
       patients: user?.admin ? dir.accounts.filter((a) => a.role === "patient").map(profile) : void 0,
       members: user?.admin ? dir.accounts.filter((a) => !a.admin && a.role !== "patient").map(profile) : void 0
@@ -2728,7 +2842,7 @@ function operatorVisit(t, clinical) {
   };
 }
 function snapshot(rows, keys, session, compact = false) {
-  const { role, user, setup, legacy, googleClient, members, challenge } = session;
+  const { role, user, setup, legacy, googleClient, members } = session;
   const admin = user?.role === "admin" && user.admin === true;
   const staff = user?.role === "staff";
   const operator = staff || admin;
@@ -2830,9 +2944,10 @@ function snapshot(rows, keys, session, compact = false) {
     me: user && !user.id.startsWith("device-") ? profile(user) : void 0,
     legacy,
     googleClient,
+    googleManaged: session.googleManaged,
+    googleRedirect: session.googleRedirect,
     members,
-    patients: session.patients,
-    challenge
+    patients: session.patients
   };
 }
 var MAX_UPLOAD = 4 * 1024 * 1024;
@@ -2998,6 +3113,11 @@ async function handleClinic(req, store, local = false) {
         403
       );
     const session = await access(req, headers, store, data, local);
+    if (session.authorizationUrl) return send({ authorizationUrl: session.authorizationUrl });
+    if (action === "challenge")
+      return send({ challenge: session.challenge, googleClient: session.googleClient });
+    if (data.flow === "redirect" && (action === "google" || action === "link-google"))
+      return send({ ok: true });
     if (action === "audit" || action === "records") {
       const user = session.user;
       if (!user || !(action === "audit" && user.role === "staff" || user.role === "admin" && user.admin))
@@ -3092,6 +3212,9 @@ async function handleClinic(req, store, local = false) {
 export {
   ClinicError,
   drainJobs,
+  googleCallback,
+  googleCallbackPath,
+  googleConfig,
   googleProof,
   handleClinic,
   tick,

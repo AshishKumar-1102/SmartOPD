@@ -222,6 +222,11 @@ test("Two load-balanced Node processes serve Brotli assets and share bookings", 
       });
     });
     const origin = "http://127.0.0.1:" + port;
+    const callback = await fetch(origin + "/api/oauth/google/callback?code=private-code");
+    assert.equal(callback.status, 200);
+    assert.equal(callback.headers.get("referrer-policy"), "no-referrer");
+    assert.doesNotMatch(await callback.text(), /private-code/);
+    assert.match((await fetch(origin + "/google-callback.js")).headers.get("content-type"), /javascript/);
     const asset = await fetch(origin + "/app.js", { headers: { "accept-encoding": "br" } });
     assert.equal(asset.headers.get("content-encoding"), "br");
     assert.ok((await asset.text()).includes("SmartOPD"));

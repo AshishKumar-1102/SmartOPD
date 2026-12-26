@@ -1,19 +1,94 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { once } from "node:events";
+import { createServer } from "node:net";
 import { chromium } from "playwright-core";
 import { unstable_startWorker as startWorker } from "wrangler";
 
-test("Mobile booking, search, WebP preview and full report", async t => {
+async function portalBrowser(t, port = 0, bindings = {}, outboundService) {
   const worker = await startWorker({
-    config: "wrangler.jsonc", sendMetrics: false, envFiles: [],
-    dev: { persist: false, watch: false, inspector: false, remote: false,
-      server: { hostname: "127.0.0.1", port: 0 }, logLevel: "error" },
+    config: "wrangler.jsonc", sendMetrics: false, envFiles: [], bindings,
+    dev: { persist: false, watch: false, inspector: false, remote: false, outboundService,
+      server: { hostname: "127.0.0.1", port }, logLevel: "error" },
   });
   t.after(() => worker.dispose());
   const browser = await chromium.launch({ channel: process.env.CHROME_CHANNEL || "chrome" });
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 360, height: 800 } });
   page.setDefaultTimeout(8000);
+  return { page, url: (await worker.url).origin };
+}
+
+test("Doctor and Staff initialize Google sign-in with a fresh nonce and display the exact origin", async t => {
+  const { page, url } = await portalBrowser(t);
+  await page.route("https://accounts.google.com/gsi/client", route => route.fulfill({
+    contentType: "application/javascript",
+    body: `window.google = { accounts: { id: {
+      initialize({client_id, nonce}) { window.init = {client_id, nonce} },
+      renderButton(el) { el.textContent = "Google test button" }
+    } } }`,
+  }));
+  const nonces = new Set();
+  for (const role of ["doctor", "staff"]) {
+    await page.goto(url + "/#" + role);
+    await page.getByRole("button", { name: /Already registered/ }).click();
+    await page.getByText("Google test button").waitFor();
+    const init = await page.evaluate(() => window.init);
+    assert.match(init.nonce, /^[a-f0-9]{64}$/);
+    nonces.add(init.nonce);
+    await page.locator(".google-help summary").click();
+    const help = page.locator(".google-address");
+    assert.match(await help.innerText(), /Authorized JavaScript origins/);
+    assert.deepEqual(await help.locator("code").allTextContents(), [init.client_id, url]);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await page.goto("about:blank");
+  }
+  assert.equal(nonces.size, 2);
+});
+
+test("Google OAuth returns to the correct portal with strict cookies and clears the query", async t => {
+  const socket = createServer();
+  socket.listen(0, "127.0.0.1");
+  await once(socket, "listening");
+  const { port } = socket.address();
+  await new Promise(done => socket.close(done));
+  const exchanges = [];
+  const { page, url } = await portalBrowser(t, port, {
+    GOOGLE_CLIENT_ID: { type: "plain_text", value: "12345-testclient.apps.googleusercontent.com" },
+    GOOGLE_CLIENT_SECRET: { type: "plain_text", value: "fixture-only" },
+    GOOGLE_OAUTH_ORIGIN: { type: "plain_text", value: "http://127.0.0.1:" + port },
+  }, async req => {
+    if (req.url === "https://oauth2.googleapis.com/token")
+      exchanges.push(new URLSearchParams(await req.text()).get("code"));
+    return new Response(null, { status: 400 });
+  });
+  await page.route("https://accounts.google.com/o/oauth2/v2/auth**", route => {
+    const params = new URL(route.request().url()).searchParams;
+    const back = new URL(params.get("redirect_uri"));
+    const state = params.get("state");
+    back.searchParams.set("state", state);
+    back.searchParams.set("code", "test-" + state.split(".")[0]);
+    return route.fulfill({ status: 302, headers: { Location: back.href } });
+  });
+  for (const role of ["doctor", "staff"]) {
+    await page.goto(url + "/#" + role);
+    await page.getByRole("button", { name: /Already registered/ }).click();
+    await page.locator(".google-help summary").click();
+    const callback = url + "/api/oauth/google/callback";
+    assert.equal(await page.locator(".google-address code").last().textContent(), callback);
+    await page.getByRole("button", { name: "Continue with Google" }).click();
+    await page.getByText(/Google could not verify/).waitFor();
+    assert.equal(page.url(), callback);
+    assert.equal(await page.getByRole("link").getAttribute("href"), "/#" + role);
+    await page.goto(callback + "?error=access_denied&state=" + role + ".google." + "a".repeat(32));
+    await page.getByText(/cancelled or declined/).waitFor();
+    assert.equal(page.url(), callback);
+  }
+  assert.deepEqual(exchanges, ["test-doctor", "test-staff"]);
+});
+
+test("Mobile booking, search, WebP preview and full report", async t => {
+  const { page, url } = await portalBrowser(t);
   const errors = [], requests = [];
   page.on("pageerror", error => errors.push(error.message));
   page.on("request", req => requests.push(req.url()));
@@ -21,7 +96,6 @@ test("Mobile booking, search, WebP preview and full report", async t => {
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
       "Horizontal overflow at " + page.url());
   };
-  const url = (await worker.url).origin;
   await page.goto(url);
   await fits();
   await page.locator(".choose-patient").click();

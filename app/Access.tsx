@@ -14,6 +14,7 @@ import {
   SkipForward,
   RotateCcw,
   Check,
+  Copy,
   Monitor,
 } from "lucide-react";
 import type { Role, Snapshot, Summary } from "../lib/clinic";
@@ -80,7 +81,100 @@ function googleScript() {
     document.head.appendChild(script);
   }));
 }
-function GoogleButton({
+function GoogleAddress({ client, redirect = false }: { client: string; redirect?: boolean }) {
+  const [copied, setCopied] = useState(false);
+  const addressField = useRef<HTMLElement>(null);
+  const address = location.origin + (redirect ? "/api/oauth/google/callback" : "");
+  const consoleUrl = "https://console.cloud.google.com/auth/clients" +
+    (client.startsWith("578421588599-") ? "?project=smartopd-518406" : "");
+  return (
+    <div className="google-address small">
+      <p>
+        In <a href={consoleUrl} target="_blank" rel="noreferrer">Google Cloud Console</a>,
+        open the Web application client below.
+      </p>
+      <code>{client || "No client selected"}</code>
+      <p>
+        Add this exact address to <b>{redirect ? "Authorized redirect URIs" : "Authorized JavaScript origins"}</b> and save.
+        {" "}Doctor and Staff use the same address.
+      </p>
+      <code ref={addressField}>{address}</code>
+      <button className="text" type="button" onClick={async () => {
+        try {
+          await navigator.clipboard.writeText(address);
+          setCopied(true);
+        } catch {
+          if (addressField.current) window.getSelection()?.selectAllChildren(addressField.current);
+        }
+      }}>
+        {copied ? <Check /> : <Copy />} {copied ? "Copied" : "Copy address"}
+      </button>
+    </div>
+  );
+}
+
+function GoogleRedirect({ role, link }: { role: Role; link: boolean }) {
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
+  const controller = useRef<AbortController | null>(null);
+  useEffect(() => () => controller.current?.abort(), []);
+  async function start() {
+    if (pending) return;
+    setError("");
+    setPending(true);
+    const request = new AbortController();
+    controller.current = request;
+    try {
+      const res = await fetch("/api/clinic", {
+        method: "POST", cache: "no-store",
+        headers: { "Content-Type": "application/json", "X-OPD": "1" },
+        signal: AbortSignal.any([request.signal, AbortSignal.timeout(12000)]),
+        body: JSON.stringify({ action: "challenge", flow: "redirect", portal: role, link }),
+      });
+      const { authorizationUrl } = await res.json();
+      if (!res.ok || !authorizationUrl) throw Error();
+      const target = new URL(authorizationUrl);
+      if (target.origin !== "https://accounts.google.com" || target.pathname !== "/o/oauth2/v2/auth")
+        throw Error();
+      if (!request.signal.aborted) location.assign(target.href);
+    } catch {
+      if (!request.signal.aborted) setError("Could not open Google. Use your password or retry.");
+    } finally {
+      if (!request.signal.aborted) setPending(false);
+    }
+  }
+  return (
+    <>
+      <button className="outline full" type="button" onClick={start} disabled={pending}>
+        {pending ? "Opening Google…" : link ? "Connect Google account" : "Continue with Google"}
+      </button>
+      {error && <small className="error" role="alert">{error}</small>}
+    </>
+  );
+}
+
+function GoogleButton({ data, role, run, link = false }: {
+  data: Snapshot; role: Role; run: Run; link?: boolean;
+}) {
+  if (!data.googleClient)
+    return <p className="google-unset small muted">Google sign-in is unavailable. Please use your password.</p>;
+  return (
+    <>
+      {data.googleRedirect
+        ? <GoogleRedirect role={role} link={link} />
+        : <GooglePopup role={role} client={data.googleClient} run={run} link={link} />}
+      <details className="google-help">
+        <summary>Google says “Access blocked”?</summary>
+        <p className="small muted">
+          Use your password and share these settings with the clinic administrator.
+        </p>
+        <GoogleAddress client={data.googleClient} redirect={data.googleRedirect} />
+      </details>
+    </>
+  );
+}
+
+function GooglePopup({
   role,
   client,
   run,
@@ -99,7 +193,6 @@ function GoogleButton({
   const [message, setMessage] = useState("Loading Google sign-in…");
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
-    if (!client) return;
     let active = true;
     async function mount() {
       try {
@@ -111,9 +204,9 @@ function GoogleButton({
           signal: AbortSignal.timeout(12000),
           body: JSON.stringify({ action: "challenge", portal: role }),
         });
-        const { challenge } = (await response.json()) as { challenge: string };
+        const { challenge, googleClient } = await response.json();
         if (!active || !box.current) return;
-        if (!response.ok || !challenge) throw Error();
+        if (!response.ok || !challenge || googleClient !== client) throw Error();
         g.accounts.id.initialize({
           client_id: client,
           nonce: challenge,
@@ -148,12 +241,6 @@ function GoogleButton({
       clearInterval(timer);
     };
   }, [client, role, attempt, link]);
-  if (!client)
-    return (
-      <div className="google-unset small muted">
-        Google sign-in is awaiting the clinic’s Google OAuth client ID.
-      </div>
-    );
   return (
     <div className="google">
       <div ref={box} />
@@ -346,7 +433,7 @@ export function Auth({ data, run, busy, role }: AccessProps) {
         {!register && (
           <>
             <div className="divider">or</div>
-            <GoogleButton client={data.googleClient} run={run} role={role} />
+            <GoogleButton data={data} run={run} role={role} />
             <small className="muted link-hint">
               For Google, sign in by email first and link your account in
               Account settings.
@@ -405,7 +492,7 @@ export function Account({
               </p>
               <GoogleButton
                 role={role}
-                client={data.googleClient}
+                data={data}
                 run={run}
                 link
               />
@@ -721,20 +808,12 @@ export function Team({ data, run, busy }: Props) {
               setMode("team");
           }}
         >
-          <p>
-            Check your Web client in{" "}
-            <a
-              href="https://console.cloud.google.com/auth/clients?project=smartopd-518406"
-              target="_blank"
-              rel="noreferrer"
-            >
-              Google Cloud Console
-            </a>
-            . This address must be an authorized JavaScript origin.
-          </p>
-          <code className="wrap">
-            {typeof location !== "undefined" && location.origin}
-          </code>
+          <GoogleAddress client={data.googleClient} redirect={data.googleRedirect} />
+          {data.googleManaged ? (
+            <p className="small muted">
+              The server manages this OAuth 2.0 client. Update GOOGLE_CLIENT_ID on the server to change it.
+            </p>
+          ) : <>
           <label>
             Google OAuth client ID
             <input
@@ -751,6 +830,7 @@ export function Team({ data, run, busy }: Props) {
           <button className="primary" disabled={busy}>
             Save configuration
           </button>
+          </>}
         </form>
       )}
     </section>

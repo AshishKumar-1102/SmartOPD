@@ -63,6 +63,15 @@ test("Workers serves the app, protects setup and routes API requests to D1", asy
   assert.match(home.headers.get("content-security-policy"), /frame-ancestors 'none'/);
   assert.equal((await site.get("/events")).status, 204);
   assert.equal((await site.get("/api/clinic")).status, 405);
+  const callback = await site.get("/api/oauth/google/callback?code=do-not-reflect");
+  assert.equal(callback.status, 200);
+  assert.match(callback.headers.get("cache-control"), /no-store/);
+  assert.equal(callback.headers.get("referrer-policy"), "no-referrer");
+  assert.match(callback.headers.get("content-security-policy"), /frame-ancestors 'none'/);
+  const page = await callback.text();
+  assert.doesNotMatch(page, /do-not-reflect/);
+  assert.match(page, /src="\/google-callback.js"/);
+  assert.match((await site.get("/google-callback.js")).headers.get("content-type"), /javascript/);
   assert.equal((await site.get("/backend/schema.sql")).status, 404);
   const read = { action: "read", portal: "admin", adminKey: key() };
   assert.equal((await site.post(read, { origin: "https://other.test" })).status, 403);

@@ -1,4 +1,5 @@
-import { handleClinic, whatsappConfig, drainJobs } from "./lib/clinic.ts";
+import { handleClinic, whatsappConfig, drainJobs,
+  googleCallback, googleCallbackPath, googleConfig } from "./lib/clinic.ts";
 import { openStore } from "./backend/d1.mjs";
 import { directoryCache } from "./backend/services.mjs";
 import { observe, withDeadline } from "./backend/telemetry.mjs";
@@ -41,6 +42,8 @@ export default {
   },
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
+    if (url.pathname === googleCallbackPath && request.method === "GET")
+      return googleCallback();
     // Older bundles open an EventSource. A 204 tells them to stop reconnecting.
     if (url.pathname === "/events" && request.method === "GET")
       return new Response(null, { status: 204 });
@@ -64,6 +67,7 @@ export default {
       store.cache = directoryCache(env, defer);
       store.config = {
         ...deliverySettings(env, url.origin),
+        google: googleConfig(env),
         ownerOnly: true,
         setupConfigured: env.OPD_SETUP_KEY?.length >= 32,
         isOwner: isOwner(request, env.OPD_SETUP_KEY),
