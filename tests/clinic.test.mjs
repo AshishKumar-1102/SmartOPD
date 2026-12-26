@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { randomUUID, generateKeyPairSync, sign, createHash } from "node:crypto";
 import { turn } from "../lib/turn.ts";
 import { openStore } from "../backend/sqlite.mjs";
-import { handleClinic, today, googleProof, googleConfig, whatsappConfig } from "../backend/clinic.mjs";
+import { handleClinic, today, googleProof, googleConfig, smsConfig, whatsappConfig, drainJobs } from "../backend/clinic.mjs";
 
 // Deterministic entropy for the six test digits only. The application has no bypass.
 const randomValues = globalThis.crypto.getRandomValues.bind(globalThis.crypto);
@@ -990,6 +990,116 @@ test("Web Push requests prompt delivery at two ahead, next and called without re
     );
   }
   assert.ok(!JSON.stringify(await refresh()).includes(endpoint));
+});
+
+const testSms = {
+  TWILIO_ACCOUNT_SID: "AC" + "2".repeat(32),
+  TWILIO_AUTH_TOKEN: "fake-sms-token",
+  TWILIO_SMS_FROM: "+14155550123",
+  TWILIO_SMS_DAILY_LIMIT: "10",
+};
+test("SMS needs configuration, patient consent and an unchanged booking number", async t => {
+  const { setup, api, command, store } = harness();
+  const calls = t.mock.method(globalThis, "fetch", async () => new Response());
+  for (const field of Object.keys(testSms))
+    assert.equal(smsConfig({ ...testSms, [field]: "" }), undefined);
+  for (const limit of ["0", "-1", "1.5", "invalid"])
+    assert.equal(smsConfig({ ...testSms, TWILIO_SMS_DAILY_LIMIT: limit }), undefined);
+  const q = await setup();
+  assert.equal((await api()).smsReady, false);
+  await api("book", { ...booking(q, "No sender"), sms: true });
+  store.config = { origin: "https://example.test", sms: smsConfig(testSms) };
+  assert.equal((await api()).smsReady, true);
+  await api("book", { ...booking(q, "No consent"), sms: "true" });
+  const changed = { ...booking(q, "New phone"), sms: true };
+  let doc = (await api("book", changed)).doctors[0];
+  assert.equal(calls.mock.callCount(), 1);
+  doc = (await command(doc, "edit-token", { ...changed, phone: "9123456789" })).doctors[0];
+  doc = (await command(doc, "walk-in", { ...booking(doc, "Walk in"), sms: true })).doctors[0];
+  for (let i = 0; i < 7; i++) doc = (await command(doc, "next")).doctors[0];
+  assert.equal(calls.mock.callCount(), 1);
+});
+
+test("SMS confirms booking and sends one reminder on entering the 2–3 range", async t => {
+  const { setup, api, command, store, rows } = harness();
+  store.config = { origin: "https://example.test", sms: smsConfig(testSms) };
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    calls.push({ url, options });
+    return new Response(null, { status: 201 });
+  });
+  const input = { ...booking(await setup()), phone: "+91 98765 43210", sms: true };
+  const booked = await api("book", input);
+  assert.doesNotMatch(JSON.stringify(booked), /smsOptInAt|smsReminderClaimed|fake-sms-token|9876543210/);
+  await api("book", input);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].options.body.get("Body"), "SmartOPD: Token #029 booked.");
+  let q = booked.doctors[0];
+  for (const action of ["next", "next", "pause", "pause", "next", "next", "next"])
+    q = (await command(q, action)).doctors[0];
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].options.body.get("Body"), "SmartOPD: Token #029. 3 patients ahead. Please get ready.");
+  for (const { url, options } of calls) {
+    assert.equal(url, "https://api.twilio.com/2010-04-01/Accounts/" + testSms.TWILIO_ACCOUNT_SID + "/Messages.json");
+    assert.equal(options.redirect, "manual");
+    assert.equal(options.body.get("From"), testSms.TWILIO_SMS_FROM);
+    assert.equal(options.body.get("To"), "+919876543210");
+    assert.equal(options.body.get("ValidityPeriod"), "60");
+    assert.ok(!options.body.toString().includes(input.key));
+  }
+  assert.ok(![...rows.keys()].some(key => key.includes("9876543210")));
+});
+
+test("Booking already two away combines SMS, enforces daily limits and tolerates a provider failure", async t => {
+  const { setup, api, store } = harness();
+  store.config = { origin: "https://example.test", sms: smsConfig({ ...testSms, TWILIO_SMS_DAILY_LIMIT: "1" }) };
+  const calls = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 400 }));
+  t.mock.method(console, "warn", () => {});
+  await setup();
+  for (const q of (await api()).doctors.slice(2, 4)) {
+    const input = { ...booking(q), sms: true };
+    await api("book", input);
+    await api("book", input);
+    assert.equal(calls.mock.callCount(), 1);
+  }
+  assert.match(calls.mock.calls[0].arguments[1].body.get("Body"), /booked\. 2 patients ahead/);
+});
+
+test("Background SMS uses the current position, drops cancelled bookings and honors the recipient cap", async t => {
+  const store = openStore(":memory:");
+  t.after(() => store.close());
+  store.config = { origin: "https://example.test", sms: smsConfig(testSms) };
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (_, options) => {
+    calls.push(options.body.get("Body"));
+    return new Response(null, { status: 201 });
+  });
+  const admin = actor(store, "admin"), patient = actor(store, "patient"), owner = account();
+  await admin("setup", owner);
+  let q = (await admin("login", owner)).doctors[0];
+  const first = { ...booking(q), sms: true };
+  q = (await patient("book", first)).doctors[0];
+  const [job] = await store.pendingJobs();
+  assert.doesNotMatch(job.payload, /9876543210|Example Visitor|fake-sms-token/);
+  await Promise.all([drainJobs(store), drainJobs(store)]);
+  assert.equal(calls.length, 1);
+  for (let i = 0; i < 3; i++) q = (await admin("next", ref(q))).doctors[0];
+  await drainJobs(store);
+  assert.equal(calls.length, 2);
+  assert.match(calls[1], /2 patients ahead/);
+  const cancelled = { ...booking(q, "Cancelled"), sms: true };
+  await patient("book", cancelled);
+  await patient("cancel", cancelled);
+  await drainJobs(store);
+  assert.equal(calls.length, 2);
+  const visitDate = new Date(Date.parse(q.date) + 86400000).toISOString().slice(0, 10);
+  for (const name of ["One", "Two", "Three"]) {
+    await store.clean(Math.floor(Date.now() / 60000) - 1);
+    await patient("book", { ...booking(q, name), visitDate, slot: "12:00", sms: true });
+    await drainJobs(store);
+  }
+  assert.equal(calls.length, 4);
+  assert.ok(calls[2].endsWith("booked for " + visitDate + " at 12:00 IST."));
 });
 
 const testWhatsApp = {

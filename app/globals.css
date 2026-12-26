@@ -2478,17 +2478,6 @@ footer.container {
 .google-unset {
   text-align: center;
 }
-.google-help {
-  margin: 14px 0;
-  font-size: 0.875rem;
-  text-align: left;
-}
-.google-help summary {
-  color: var(--brand);
-  cursor: pointer;
-  font-weight: 580;
-}
-.google-help[open] summary { margin-bottom: 8px; }
 .google-address {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -3502,11 +3491,6 @@ header .staff-button svg {
   font-weight: 600;
   margin-top: 5px;
 }
-.link-hint {
-  display: block;
-  text-align: center;
-  margin-top: 12px;
-}
 .application {
   padding: 18px;
   border-radius: 10px;
@@ -3544,14 +3528,14 @@ header .staff-button svg {
 .form.booking-form label {
   font-size: 1rem;
 }
-.form.booking-form .whatsapp-opt {
+.form.booking-form .phone-opt {
   display: flex;
   align-items: flex-start;
   gap: 10px;
   font-size: 0.875rem;
   font-weight: 470;
 }
-.form.booking-form .whatsapp-opt input {
+.form.booking-form .phone-opt input {
   flex: none;
   width: 18px;
   height: 18px;

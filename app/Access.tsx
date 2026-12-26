@@ -158,20 +158,9 @@ function GoogleButton({ data, role, run, link = false }: {
 }) {
   if (!data.googleClient)
     return <p className="google-unset small muted">Google sign-in is unavailable. Please use your password.</p>;
-  return (
-    <>
-      {data.googleRedirect
-        ? <GoogleRedirect role={role} link={link} />
-        : <GooglePopup role={role} client={data.googleClient} run={run} link={link} />}
-      <details className="google-help">
-        <summary>Google says “Access blocked”?</summary>
-        <p className="small muted">
-          Use your password and share these settings with the clinic administrator.
-        </p>
-        <GoogleAddress client={data.googleClient} redirect={data.googleRedirect} />
-      </details>
-    </>
-  );
+  return data.googleRedirect
+    ? <GoogleRedirect role={role} link={link} />
+    : <GooglePopup role={role} client={data.googleClient} run={run} link={link} />;
 }
 
 function GooglePopup({
@@ -434,10 +423,6 @@ export function Auth({ data, run, busy, role }: AccessProps) {
           <>
             <div className="divider">or</div>
             <GoogleButton data={data} run={run} role={role} />
-            <small className="muted link-hint">
-              For Google, sign in by email first and link your account in
-              Account settings.
-            </small>
           </>
         )}
         <button

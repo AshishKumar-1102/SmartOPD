@@ -165,13 +165,14 @@ test("Worker sends an encrypted two-ahead push with WhatsApp disabled", async (t
   t.after(site.stop);
   const data = await success(await site.post({ action: "read" }));
   assert.equal(data.whatsappReady, false);
+  assert.equal(data.smsReady, false);
   assert.equal(data.pushKey, server.publicKey);
   assert.ok(!JSON.stringify(data).includes(server.privateKey));
   const { code, round } = data.doctors.find((q) => q.code === "DOC103");
   const endpoint = "https://fcm.googleapis.com/fcm/send/worker-test";
   const booked = await success(await site.post({
     action: "book", code, round, name: "Demo Visitor", phone: "9876543210",
-    gender: "Other", age: 28, key: key(), whatsapp: true,
+    gender: "Other", age: 28, key: key(), whatsapp: true, sms: true,
     subscription: {
       endpoint,
       keys: { auth: Buffer.alloc(16, 3).toString("base64url"), p256dh: pair().publicKey },

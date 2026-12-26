@@ -1,4 +1,4 @@
-import { handleClinic, whatsappConfig, drainJobs,
+import { handleClinic, smsConfig, whatsappConfig, drainJobs,
   googleCallback, googleCallbackPath, googleConfig } from "./lib/clinic.ts";
 import { openStore } from "./backend/d1.mjs";
 import { directoryCache } from "./backend/services.mjs";
@@ -31,6 +31,7 @@ function deliverySettings(env, origin) {
     RESEND_API_KEY: env.RESEND_API_KEY,
     RESEND_FROM: env.RESEND_FROM,
     whatsapp: whatsappConfig(env),
+    sms: smsConfig(env),
   };
 }
 

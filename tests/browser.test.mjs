@@ -19,7 +19,7 @@ async function portalBrowser(t, port = 0, bindings = {}, outboundService) {
   return { page, url: (await worker.url).origin };
 }
 
-test("Doctor and Staff initialize Google sign-in with a fresh nonce and display the exact origin", async t => {
+test("Doctor and Staff show Google sign-in without setup instructions", async t => {
   const { page, url } = await portalBrowser(t);
   await page.route("https://accounts.google.com/gsi/client", route => route.fulfill({
     contentType: "application/javascript",
@@ -36,10 +36,9 @@ test("Doctor and Staff initialize Google sign-in with a fresh nonce and display 
     const init = await page.evaluate(() => window.init);
     assert.match(init.nonce, /^[a-f0-9]{64}$/);
     nonces.add(init.nonce);
-    await page.locator(".google-help summary").click();
-    const help = page.locator(".google-address");
-    assert.match(await help.innerText(), /Authorized JavaScript origins/);
-    assert.deepEqual(await help.locator("code").allTextContents(), [init.client_id, url]);
+    assert.match(init.client_id, /\.apps\.googleusercontent\.com$/);
+    assert.doesNotMatch(await page.locator("body").textContent(),
+      /Access blocked|For Google, sign in by email first|Authorized JavaScript origins/);
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     await page.goto("about:blank");
   }
@@ -73,9 +72,8 @@ test("Google OAuth returns to the correct portal with strict cookies and clears 
   for (const role of ["doctor", "staff"]) {
     await page.goto(url + "/#" + role);
     await page.getByRole("button", { name: /Already registered/ }).click();
-    await page.locator(".google-help summary").click();
     const callback = url + "/api/oauth/google/callback";
-    assert.equal(await page.locator(".google-address code").last().textContent(), callback);
+    assert.equal(await page.locator(".google-address, .google-help, .link-hint").count(), 0);
     await page.getByRole("button", { name: "Continue with Google" }).click();
     await page.getByText(/Google could not verify/).waitFor();
     assert.equal(page.url(), callback);
@@ -87,8 +85,18 @@ test("Google OAuth returns to the correct portal with strict cookies and clears 
   assert.deepEqual(exchanges, ["test-doctor", "test-staff"]);
 });
 
-test("Mobile booking, search, WebP preview and full report", async t => {
-  const { page, url } = await portalBrowser(t);
+test("Mobile booking, SMS consent, search, WebP preview and full report", async t => {
+  const messages = [];
+  const { page, url } = await portalBrowser(t, 0, {
+    TWILIO_ACCOUNT_SID: { type: "plain_text", value: "AC" + "2".repeat(32) },
+    TWILIO_AUTH_TOKEN: { type: "plain_text", value: "browser-test-only" },
+    TWILIO_SMS_FROM: { type: "plain_text", value: "+14155550123" },
+    TWILIO_SMS_DAILY_LIMIT: { type: "plain_text", value: "3" },
+  }, async request => {
+    if (new URL(request.url).hostname === "api.twilio.com")
+      messages.push(new URLSearchParams(await request.text()));
+    return new Response(null, { status: 201 });
+  });
   const errors = [], requests = [];
   page.on("pageerror", error => errors.push(error.message));
   page.on("request", req => requests.push(req.url()));
@@ -107,12 +115,23 @@ test("Mobile booking, search, WebP preview and full report", async t => {
   await page.getByRole("button", { name: /City Care Polyclinic/ }).click();
   await page.getByRole("button", { name: /Verma/ }).click();
   await page.locator("input[name=name]").fill("Demo Browser");
+  const sms = page.getByRole("checkbox", { name: /Send SMS/ });
+  assert.equal(await sms.isChecked(), false);
+  await page.locator("input[name=phone]").fill("9123456789");
+  await sms.check();
   await page.locator("input[name=phone]").fill("9876543210");
+  assert.equal(await sms.isChecked(), false);
+  await sms.check();
   await page.locator("input[name=age]").fill("24");
   await page.locator("select[name=gender]").selectOption("Other");
   await fits();
   await page.locator("button[value=regular]").click();
   await page.getByRole("heading", { name: "Your token" }).waitFor();
+  for (let i = 0; !messages.length && i < 100; i++) await new Promise(done => setTimeout(done, 20));
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].get("To"), "+919876543210");
+  assert.match(messages[0].get("Body"), /^SmartOPD: Token #\d+ booked\./);
+  assert.doesNotMatch(messages[0].get("Body"), /Demo Browser|Verma|9876543210/);
   const png = await page.evaluate(() => {
     const canvas = document.createElement("canvas");
     canvas.width = 1600;

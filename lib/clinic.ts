@@ -13,7 +13,7 @@ import {
   type Subscription,
 } from "./delivery.ts";
 import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from "jose";
-export { whatsappConfig, drainJobs } from "./delivery.ts";
+export { smsConfig, whatsappConfig, drainJobs } from "./delivery.ts";
 // Shared by the hosted Worker and the standalone Node server.
 export type Row = { id: string; revision: number; value: string };
 export type Store = {
@@ -107,6 +107,8 @@ export type Visit = Progress &
   Clinical & {
     fee?: Payment;
     email?: string;
+    smsOptInAt?: number;
+    smsReminderClaimed?: boolean;
     whatsappOptInAt?: number;
     twoAheadSent?: boolean;
     subscription?: Subscription;
@@ -186,6 +188,7 @@ export type Snapshot = {
   pushKey?: string;
   mailReady?: boolean;
   whatsappReady?: boolean;
+  smsReady?: boolean;
   ownerRequired?: boolean;
   setupConfigured?: boolean;
   doctors: Summary[];
@@ -1148,8 +1151,11 @@ async function commitQueue(store: Store, row: Row, before: Queue, q: Queue) {
   // Claim the alert in the same revision as the position change. Only the
   // winning writer may send, even on retries, resume or priority reordering.
   const events = deliveryEvents(before, q);
-  for (const event of events)
-    if (event.twoAhead) event.visit.twoAheadSent = true;
+  for (const event of events) {
+    if ("sms" in event) {
+      if (event.sms !== "booking") event.visit.smsReminderClaimed = true;
+    } else if (event.twoAhead) event.visit.twoAheadSent = true;
+  }
   const json = JSON.stringify(q);
   if (new TextEncoder().encode(json).length > 1850000)
     throw new ClinicError(
@@ -1436,6 +1442,10 @@ async function mutate(
           : {}),
         subscription:
           action === "book" ? subscription(data.subscription) : undefined,
+        smsOptInAt:
+          action === "book" && data.sms === true && store.config?.sms
+            ? Date.now()
+            : undefined,
         whatsappOptInAt:
           action === "book" && data.whatsapp === true && store.config?.whatsapp
             ? Date.now()
@@ -1636,7 +1646,10 @@ async function mutate(
           ticket.source === "online" && ticket.age !== undefined,
         );
         // A patient's permission applies only to the number they entered.
-        if (ticket.phone !== details.phone) delete ticket.whatsappOptInAt;
+        if (ticket.phone !== details.phone) {
+          delete ticket.smsOptInAt;
+          delete ticket.whatsappOptInAt;
+        }
         Object.assign(ticket, details);
         log(q, "Edited patient details", user, ticket);
         break;
@@ -2252,6 +2265,7 @@ export async function handleClinic(
     result.pushKey = cfg?.VAPID_PRIVATE ? cfg.VAPID_PUBLIC : undefined;
     result.mailReady = !!(cfg?.RESEND_API_KEY && cfg.RESEND_FROM);
     result.whatsappReady = !!cfg?.whatsapp;
+    result.smsReady = !!cfg?.sms;
     if (session.user?.role === "patient" && data.portal !== "display")
       result.history = await history(store, session.user.id);
     return send(result);

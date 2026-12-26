@@ -199,6 +199,7 @@ export function QueueCard({
 }
 export function BookCard({
   children,
+  smsReady,
   whatsappReady,
   q,
   t,
@@ -212,6 +213,7 @@ export function BookCard({
   submit: (details: Booking) => Promise<boolean>;
   offline: boolean;
   children?: React.ReactNode;
+  smsReady?: boolean;
   whatsappReady?: boolean;
 }) {
   return (
@@ -241,6 +243,7 @@ export function BookCard({
       {children}
       <BookingForm
         queue={q}
+        smsReady={smsReady}
         whatsappReady={whatsappReady}
         key={q.code}
         busy={busy}

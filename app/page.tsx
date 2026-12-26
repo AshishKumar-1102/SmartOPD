@@ -1021,6 +1021,7 @@ export default function App() {
                     />
                   ) : (
                     <BookCard
+                      smsReady={data.smsReady}
                       whatsappReady={data.whatsappReady}
                       q={q}
                       t={t}

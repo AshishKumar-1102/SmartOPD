@@ -13,6 +13,7 @@ export type Settings = {
   VAPID_PRIVATE?: string;
   RESEND_API_KEY?: string;
   RESEND_FROM?: string;
+  sms?: ReturnType<typeof smsConfig>;
   whatsapp?: ReturnType<typeof whatsappConfig>;
   origin: string;
   ownerOnly?: boolean;
@@ -21,21 +22,23 @@ export type Settings = {
 };
 // Only the server reads these settings. A separate budget explicitly enables
 // paid sends. Browser alerts work independently, including on delivery failure.
-export function whatsappConfig(env: Record<string, string | undefined>) {
-  const {
-    TWILIO_ACCOUNT_SID: account,
-    TWILIO_AUTH_TOKEN: token,
-    TWILIO_WHATSAPP_FROM: from,
-    TWILIO_WHATSAPP_CONTENT_SID: template,
-  } = env;
-  const limit = Number(env.TWILIO_WHATSAPP_DAILY_LIMIT);
+function twilioConfig(env: Record<string, string | undefined>, channel: "SMS" | "WHATSAPP") {
+  const { TWILIO_ACCOUNT_SID: account, TWILIO_AUTH_TOKEN: token } = env;
+  const from = env[`TWILIO_${channel}_FROM`];
+  const limit = Number(env[`TWILIO_${channel}_DAILY_LIMIT`]);
   if (
     !account || !/^AC[0-9a-f]{32}$/i.test(account) || !token ||
     !from || !/^\+[1-9]\d{6,14}$/.test(from) ||
-    !template || !/^HX[0-9a-f]{32}$/i.test(template) ||
     !Number.isSafeInteger(limit) || limit < 1
   ) return;
-  return { account, token, from, template, limit };
+  return { account, token, from, limit };
+}
+export function smsConfig(env: Record<string, string | undefined>) {
+  return twilioConfig(env, "SMS");
+}
+export function whatsappConfig(env: Record<string, string | undefined>) {
+  const cfg = twilioConfig(env, "WHATSAPP"), template = env.TWILIO_WHATSAPP_CONTENT_SID;
+  if (cfg && template && /^HX[0-9a-f]{32}$/i.test(template)) return { ...cfg, template };
 }
 export function subscription(value: unknown): Subscription | undefined {
   try {
@@ -86,23 +89,27 @@ function positions(q: Queue) {
   }
   return map;
 }
+type SmsNotice = "booking" | "combined" | "reminder";
+type DeliveryEvent = { visit: Visit; sms: SmsNotice } |
+  { visit: Visit; kind: string; message: string; twoAhead: boolean };
 export function deliveryEvents(before: Queue, after: Queue) {
   const a = positions(before),
     b = positions(after),
     prior = new Set(
       [...before.visits, ...(before.reservations || [])].map((v) => v.key),
     );
-  const result: {
-    visit: Visit;
-    kind: string;
-    message: string;
-    twoAhead: boolean;
-  }[] = [];
+  const result: DeliveryEvent[] = [];
   for (const v of [...after.visits, ...(after.reservations || [])]) {
-    if (v.sample || (!v.subscription && !v.email && !v.whatsappOptInAt)) continue;
+    if (v.sample) continue;
     const k = b.get(v.key),
       book = !prior.has(v.key);
     if (!book && (!k || k === a.get(v.key))) continue;
+    if (v.source === "online" && v.smsOptInAt) {
+      const near = (k === "three" || k === "two") && !v.smsReminderClaimed;
+      if (book) result.push({ visit: v, sms: near ? "combined" : "booking" });
+      else if (near) result.push({ visit: v, sms: "reminder" });
+    }
+    if (!v.subscription && !v.email && !v.whatsappOptInAt) continue;
     if (k === "two" && v.twoAheadSent) continue;
     const text =
       v.status === "scheduled"
@@ -155,6 +162,23 @@ async function reserveEmail(store: Store) {
     (await reserve(store, "mail:" + day.slice(0, 7), 2600))
   );
 }
+async function twilioMessage(
+  channel: "sms" | "whatsapp",
+  cfg: NonNullable<Settings["sms"]>,
+  fields: Record<string, string>,
+) {
+  const response = await providerFetch(channel,
+    "https://api.twilio.com/2010-04-01/Accounts/" + cfg.account + "/Messages.json",
+    {
+      method: "POST",
+      redirect: "manual",
+      signal: AbortSignal.timeout(4500),
+      headers: { Authorization: "Basic " + btoa(cfg.account + ":" + cfg.token) },
+      body: new URLSearchParams({ ...fields, ValidityPeriod: "60" }),
+    },
+  );
+  if (!response.ok) throw Error("Message request declined");
+}
 async function sendWhatsApp(
   store: Store,
   cfg: NonNullable<Settings["whatsapp"]>,
@@ -163,25 +187,45 @@ async function sendWhatsApp(
   if (!/^[6-9]\d{9}$/.test(visit.phone)) return;
   const day = new Date().toISOString().slice(0, 10);
   if (!(await reserve(store, "whatsapp:" + day, cfg.limit))) return;
-  const response = await providerFetch("whatsapp",
-    "https://api.twilio.com/2010-04-01/Accounts/" + cfg.account + "/Messages.json",
-    {
-      method: "POST",
-      redirect: "manual",
-      signal: AbortSignal.timeout(4500),
-      headers: { Authorization: "Basic " + btoa(cfg.account + ":" + cfg.token) },
-      body: new URLSearchParams({
-        From: "whatsapp:" + cfg.from,
-        To: "whatsapp:+91" + visit.phone,
-        ContentSid: cfg.template,
-        ContentVariables: JSON.stringify({
-          "1": String(visit.number).padStart(3, "0"),
-        }),
-        ValidityPeriod: "60",
-      }),
-    },
-  );
-  if (!response.ok) throw Error("WhatsApp request declined");
+  await twilioMessage("whatsapp", cfg, {
+    From: "whatsapp:" + cfg.from,
+    To: "whatsapp:+91" + visit.phone,
+    ContentSid: cfg.template,
+    ContentVariables: JSON.stringify({ "1": String(visit.number).padStart(3, "0") }),
+  });
+}
+async function sendSms(
+  store: Store, cfg: NonNullable<Settings["sms"]>,
+  visit: Visit, notice: SmsNotice, position?: string,
+) {
+  if (!visit.smsOptInAt || visit.source !== "online" || !/^[6-9]\d{9}$/.test(visit.phone) ||
+      !["waiting", "scheduled"].includes(visit.status)) return;
+  // A job may run after the line moves from three ahead to two or closer.
+  const ahead = position === "three" ? 3 : position === "two" ? 2 : 0;
+  if (notice === "reminder" && !ahead) return;
+  const token = String(visit.number).padStart(3, "0");
+  let body = "SmartOPD: Token #" + token;
+  if (notice !== "reminder") {
+    body += " booked";
+    if (visit.status === "scheduled") body += " for " + visit.visitDate + " at " + visit.slot + " IST";
+  }
+  body += ".";
+  if (notice !== "booking" && ahead) body += " " + ahead + " patients ahead. Please get ready.";
+  // Daily limits use the last minute of the UTC day as the window so the
+  // existing D1/SQLite cleaner expires the counters after midnight.
+  const day = Math.floor(Date.now() / 86400000);
+  const endMinute = (day + 1) * 1440 - 1;
+  const withinLimit = async (bucket: string, limit: number) =>
+    store.countHit ? (await store.countHit(bucket, endMinute)) <= limit : reserve(store, bucket, limit);
+  // Limit abuse across doctors without putting a phone number in a counter key.
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey("raw", enc.encode(cfg.token),
+    { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const id = await crypto.subtle.sign("HMAC", key, enc.encode("sms:" + day + ":" + visit.phone));
+  const recipient = btoa(String.fromCharCode(...new Uint8Array(id)));
+  if (!(await withinLimit("sms-recipient:" + recipient, 4))) return;
+  if (!(await withinLimit("sms:" + day, cfg.limit))) return;
+  await twilioMessage("sms", cfg, { From: cfg.from, To: "+91" + visit.phone, Body: body });
 }
 export async function deliver(
   store: Store,
@@ -192,7 +236,16 @@ export async function deliver(
   const cfg = store.config;
   if (!cfg) return;
   const work: Promise<void>[] = [];
-  for (const { visit: v, kind, message, twoAhead } of events) {
+  let current: ReturnType<typeof positions> | undefined;
+  for (const event of events) {
+    if ("sms" in event) {
+      if (cfg.sms) {
+        current ??= positions(after);
+        work.push(sendSms(store, cfg.sms, event.visit, event.sms, current.get(event.visit.key)));
+      }
+      continue;
+    }
+    const { visit: v, kind, message, twoAhead } = event;
     if (twoAhead && v.whatsappOptInAt && cfg.whatsapp)
       work.push(sendWhatsApp(store, cfg.whatsapp, v));
     const sub = subscription(v.subscription);
@@ -310,8 +363,10 @@ export async function drainJobs(store: Store) {
     for (const event of job.events) {
       const visit = visits.get(event.key);
       if (!visit || ["cancelled", "completed", "skipped"].includes(visit.status)) continue;
-      if (event.kind !== "booked" && current.get(event.key) !== event.kind) continue;
-      if (event.twoAhead && current.get(event.key) !== "two") continue;
+      if (!event.sms) {
+        if (event.kind !== "booked" && current.get(event.key) !== event.kind) continue;
+        if (event.twoAhead && current.get(event.key) !== "two") continue;
+      }
       events.push({ ...event, visit });
     }
     const config = store.config && { ...store.config, origin: job.origin || store.config.origin };

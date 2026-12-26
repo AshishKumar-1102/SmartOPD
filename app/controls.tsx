@@ -197,6 +197,7 @@ export function DoctorPicker({
 export type Booking = {
   name: string;
   phone: string;
+  sms?: boolean;
   whatsapp?: boolean;
   age?: number;
   gender?: string;
@@ -263,6 +264,7 @@ export function UrgentHelp({ t }: { t: Tr }) {
 }
 export function BookingForm({
   walk = false,
+  smsReady = false,
   whatsappReady = false,
   queue,
   busy,
@@ -271,6 +273,7 @@ export function BookingForm({
   submit,
 }: {
   walk?: boolean;
+  smsReady?: boolean;
   whatsappReady?: boolean;
   queue?: Summary;
   busy: boolean;
@@ -351,6 +354,7 @@ export function BookingForm({
             );
           const info = {
             ...(queue && !emergency ? { visitDate: day, slot } : {}),
+            ...(!walk && smsReady && { sms: form.has("sms") }),
             ...(!walk && whatsappReady && { whatsapp: form.has("whatsapp") }),
             name: name.trim(),
             phone: digits,
@@ -409,8 +413,17 @@ export function BookingForm({
             />
           </span>
         </label>
+        {!walk && smsReady && (
+          <label className="phone-opt">
+            <input type="checkbox" name="sms" key={phone} />
+            {t(
+              "Send SMS to my number above when I book and when 2 or 3 patients are ahead. Up to 2 messages.",
+              "बुकिंग होने पर और मुझसे आगे 2 या 3 मरीज़ रह जाने पर मेरे इस नंबर पर SMS भेजें। अधिकतम 2 संदेश।",
+            )}
+          </label>
+        )}
         {!walk && whatsappReady && (
-          <label className="whatsapp-opt">
+          <label className="phone-opt">
             <input type="checkbox" name="whatsapp" key={phone} />
             {t(
               "This is my WhatsApp number. Send me one SmartOPD message when 2 patients are ahead.",

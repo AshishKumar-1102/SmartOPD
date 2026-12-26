@@ -8,7 +8,7 @@ import { promisify } from "node:util";
 import { generateKeyPairSync } from "node:crypto";
 import { writeFileSync, existsSync } from "node:fs";
 import { readFile, writeFile, rm, stat } from "node:fs/promises";
-import { handleClinic, tick, whatsappConfig, drainJobs,
+import { handleClinic, tick, smsConfig, whatsappConfig, drainJobs,
   googleCallback, googleCallbackPath, googleConfig } from "./backend/clinic.mjs";
 import { openStore } from "./backend/sqlite.mjs";
 import { dailyBackup } from "./backend/backups.mjs";
@@ -61,6 +61,7 @@ store.config = {
   RESEND_API_KEY: process.env.RESEND_API_KEY,
   RESEND_FROM: process.env.RESEND_FROM,
   whatsapp: whatsappConfig(process.env),
+  sms: smsConfig(process.env),
   google: googleConfig(process.env),
 };
 store.client = "loopback";

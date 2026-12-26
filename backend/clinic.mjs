@@ -595,16 +595,19 @@ function waitingTurn(index, serving) {
 }
 
 // lib/delivery.ts
+function twilioConfig(env, channel) {
+  const { TWILIO_ACCOUNT_SID: account, TWILIO_AUTH_TOKEN: token } = env;
+  const from = env[`TWILIO_${channel}_FROM`];
+  const limit = Number(env[`TWILIO_${channel}_DAILY_LIMIT`]);
+  if (!account || !/^AC[0-9a-f]{32}$/i.test(account) || !token || !from || !/^\+[1-9]\d{6,14}$/.test(from) || !Number.isSafeInteger(limit) || limit < 1) return;
+  return { account, token, from, limit };
+}
+function smsConfig(env) {
+  return twilioConfig(env, "SMS");
+}
 function whatsappConfig(env) {
-  const {
-    TWILIO_ACCOUNT_SID: account,
-    TWILIO_AUTH_TOKEN: token,
-    TWILIO_WHATSAPP_FROM: from,
-    TWILIO_WHATSAPP_CONTENT_SID: template
-  } = env;
-  const limit = Number(env.TWILIO_WHATSAPP_DAILY_LIMIT);
-  if (!account || !/^AC[0-9a-f]{32}$/i.test(account) || !token || !from || !/^\+[1-9]\d{6,14}$/.test(from) || !template || !/^HX[0-9a-f]{32}$/i.test(template) || !Number.isSafeInteger(limit) || limit < 1) return;
-  return { account, token, from, template, limit };
+  const cfg = twilioConfig(env, "WHATSAPP"), template = env.TWILIO_WHATSAPP_CONTENT_SID;
+  if (cfg && template && /^HX[0-9a-f]{32}$/i.test(template)) return { ...cfg, template };
 }
 function subscription(value) {
   try {
@@ -649,9 +652,15 @@ function deliveryEvents(before, after) {
   );
   const result = [];
   for (const v of [...after.visits, ...after.reservations || []]) {
-    if (v.sample || !v.subscription && !v.email && !v.whatsappOptInAt) continue;
+    if (v.sample) continue;
     const k = b.get(v.key), book = !prior.has(v.key);
     if (!book && (!k || k === a.get(v.key))) continue;
+    if (v.source === "online" && v.smsOptInAt) {
+      const near = (k === "three" || k === "two") && !v.smsReminderClaimed;
+      if (book) result.push({ visit: v, sms: near ? "combined" : "booking" });
+      else if (near) result.push({ visit: v, sms: "reminder" });
+    }
+    if (!v.subscription && !v.email && !v.whatsappOptInAt) continue;
     if (k === "two" && v.twoAheadSent) continue;
     const text = v.status === "scheduled" ? "Scheduled for " + v.visitDate + " at " + v.slot + " IST." : k === "next" ? "You are next in line." : k === "two" || k === "three" ? (k === "two" ? "2" : "3") + " patients ahead. Please get ready." : k === "called" ? "It is your turn." : k === "missed" ? "Missed call. Please contact reception." : k === "desk" ? "Your service desk is ready." : k === "routed" ? "Your next stop is ready to track." : k?.startsWith("recall") ? "Please come to the room. Recall " + v.recalls + " of 2." : "";
     result.push({
@@ -675,36 +684,74 @@ async function reserveEmail(store) {
   const day = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
   return await reserve(store, "mail:" + day, 90) && await reserve(store, "mail:" + day.slice(0, 7), 2600);
 }
-async function sendWhatsApp(store, cfg, visit) {
-  if (!/^[6-9]\d{9}$/.test(visit.phone)) return;
-  const day = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
-  if (!await reserve(store, "whatsapp:" + day, cfg.limit)) return;
+async function twilioMessage(channel, cfg, fields) {
   const response = await providerFetch(
-    "whatsapp",
+    channel,
     "https://api.twilio.com/2010-04-01/Accounts/" + cfg.account + "/Messages.json",
     {
       method: "POST",
       redirect: "manual",
       signal: AbortSignal.timeout(4500),
       headers: { Authorization: "Basic " + btoa(cfg.account + ":" + cfg.token) },
-      body: new URLSearchParams({
-        From: "whatsapp:" + cfg.from,
-        To: "whatsapp:+91" + visit.phone,
-        ContentSid: cfg.template,
-        ContentVariables: JSON.stringify({
-          "1": String(visit.number).padStart(3, "0")
-        }),
-        ValidityPeriod: "60"
-      })
+      body: new URLSearchParams({ ...fields, ValidityPeriod: "60" })
     }
   );
-  if (!response.ok) throw Error("WhatsApp request declined");
+  if (!response.ok) throw Error("Message request declined");
+}
+async function sendWhatsApp(store, cfg, visit) {
+  if (!/^[6-9]\d{9}$/.test(visit.phone)) return;
+  const day = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+  if (!await reserve(store, "whatsapp:" + day, cfg.limit)) return;
+  await twilioMessage("whatsapp", cfg, {
+    From: "whatsapp:" + cfg.from,
+    To: "whatsapp:+91" + visit.phone,
+    ContentSid: cfg.template,
+    ContentVariables: JSON.stringify({ "1": String(visit.number).padStart(3, "0") })
+  });
+}
+async function sendSms(store, cfg, visit, notice, position2) {
+  if (!visit.smsOptInAt || visit.source !== "online" || !/^[6-9]\d{9}$/.test(visit.phone) || !["waiting", "scheduled"].includes(visit.status)) return;
+  const ahead = position2 === "three" ? 3 : position2 === "two" ? 2 : 0;
+  if (notice === "reminder" && !ahead) return;
+  const token = String(visit.number).padStart(3, "0");
+  let body = "SmartOPD: Token #" + token;
+  if (notice !== "reminder") {
+    body += " booked";
+    if (visit.status === "scheduled") body += " for " + visit.visitDate + " at " + visit.slot + " IST";
+  }
+  body += ".";
+  if (notice !== "booking" && ahead) body += " " + ahead + " patients ahead. Please get ready.";
+  const day = Math.floor(Date.now() / 864e5);
+  const endMinute = (day + 1) * 1440 - 1;
+  const withinLimit = async (bucket, limit) => store.countHit ? await store.countHit(bucket, endMinute) <= limit : reserve(store, bucket, limit);
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(cfg.token),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const id = await crypto.subtle.sign("HMAC", key, enc.encode("sms:" + day + ":" + visit.phone));
+  const recipient = btoa(String.fromCharCode(...new Uint8Array(id)));
+  if (!await withinLimit("sms-recipient:" + recipient, 4)) return;
+  if (!await withinLimit("sms:" + day, cfg.limit)) return;
+  await twilioMessage("sms", cfg, { From: cfg.from, To: "+91" + visit.phone, Body: body });
 }
 async function deliver(store, after, rev, events) {
   const cfg = store.config;
   if (!cfg) return;
   const work = [];
-  for (const { visit: v, kind, message: message2, twoAhead } of events) {
+  let current;
+  for (const event of events) {
+    if ("sms" in event) {
+      if (cfg.sms) {
+        current ??= positions(after);
+        work.push(sendSms(store, cfg.sms, event.visit, event.sms, current.get(event.visit.key)));
+      }
+      continue;
+    }
+    const { visit: v, kind, message: message2, twoAhead } = event;
     if (twoAhead && v.whatsappOptInAt && cfg.whatsapp)
       work.push(sendWhatsApp(store, cfg.whatsapp, v));
     const sub = subscription(v.subscription);
@@ -797,8 +844,10 @@ async function drainJobs(store) {
     for (const event of job.events) {
       const visit = visits.get(event.key);
       if (!visit || ["cancelled", "completed", "skipped"].includes(visit.status)) continue;
-      if (event.kind !== "booked" && current.get(event.key) !== event.kind) continue;
-      if (event.twoAhead && current.get(event.key) !== "two") continue;
+      if (!event.sms) {
+        if (event.kind !== "booked" && current.get(event.key) !== event.kind) continue;
+        if (event.twoAhead && current.get(event.key) !== "two") continue;
+      }
       events.push({ ...event, visit });
     }
     const config = store.config && { ...store.config, origin: job.origin || store.config.origin };
@@ -2297,8 +2346,11 @@ async function tick(store) {
 }
 async function commitQueue(store, row, before, q) {
   const events = deliveryEvents(before, q);
-  for (const event of events)
-    if (event.twoAhead) event.visit.twoAheadSent = true;
+  for (const event of events) {
+    if ("sms" in event) {
+      if (event.sms !== "booking") event.visit.smsReminderClaimed = true;
+    } else if (event.twoAhead) event.visit.twoAheadSent = true;
+  }
   const json = JSON.stringify(q);
   if (new TextEncoder().encode(json).length > 185e4)
     throw new ClinicError(
@@ -2538,6 +2590,7 @@ async function mutate(store, data, user, role, receipt) {
         ...details,
         ...emergency ? { priority: "Emergency", emergencyRequested: true } : {},
         subscription: action === "book" ? subscription(data.subscription) : void 0,
+        smsOptInAt: action === "book" && data.sms === true && store.config?.sms ? Date.now() : void 0,
         whatsappOptInAt: action === "book" && data.whatsapp === true && store.config?.whatsapp ? Date.now() : void 0,
         email: action === "book" && user?.role === "patient" && user.google && data.mail === true && store.config?.RESEND_API_KEY && store.config.RESEND_FROM ? user.email : void 0,
         owner: action === "book" && user?.role === "patient" ? user.id : void 0,
@@ -2685,7 +2738,10 @@ async function mutate(store, data, user, role, receipt) {
           { age: ticket.age, gender: ticket.gender, ...data },
           ticket.source === "online" && ticket.age !== void 0
         );
-        if (ticket.phone !== details.phone) delete ticket.whatsappOptInAt;
+        if (ticket.phone !== details.phone) {
+          delete ticket.smsOptInAt;
+          delete ticket.whatsappOptInAt;
+        }
         Object.assign(ticket, details);
         log(q, "Edited patient details", user, ticket);
         break;
@@ -3196,6 +3252,7 @@ async function handleClinic(req, store, local = false) {
     result.pushKey = cfg?.VAPID_PRIVATE ? cfg.VAPID_PUBLIC : void 0;
     result.mailReady = !!(cfg?.RESEND_API_KEY && cfg.RESEND_FROM);
     result.whatsappReady = !!cfg?.whatsapp;
+    result.smsReady = !!cfg?.sms;
     if (session.user?.role === "patient" && data.portal !== "display")
       result.history = await history(store, session.user.id);
     return send(result);
@@ -3217,6 +3274,7 @@ export {
   googleConfig,
   googleProof,
   handleClinic,
+  smsConfig,
   tick,
   today,
   whatsappConfig

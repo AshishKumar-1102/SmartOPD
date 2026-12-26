@@ -69,8 +69,8 @@ Approved doctors and staff sign in with their email and password once. In **Acco
 
 The default button uses Google Identity Services. Both portals on the hosted site share one OAuth 2.0 Web client. Google checks the address against its own settings. Publishing code to GitHub cannot update those settings.
 
-1. Open [Google Auth Platform → Clients](https://console.cloud.google.com/auth/clients?project=smartopd-518406) as the project owner. Choose the **Web application** client beginning with `578421588599-e55a`. For a custom deployment, check the client ID shown under **Google says “Access blocked”?** in the sign-in screen.
-2. Under **Authorized JavaScript origins**, add `https://smartopd.ashishkumarone8.workers.dev` and save. Keep existing entries. Omit the trailing slash and portal fragments such as `#doctor` and `#staff`. For another host or local port, use **Copy address** in the portal to get its exact origin. See [Google's setup guide](https://developers.google.com/identity/gsi/web/guides/get-google-api-clientid).
+1. Open [Google Auth Platform → Clients](https://console.cloud.google.com/auth/clients?project=smartopd-518406) as the project owner. Choose the **Web application** client beginning with `578421588599-e55a`. For a custom deployment, check the client ID under **Administration → Registrations → Google settings**.
+2. Under **Authorized JavaScript origins**, add `https://smartopd.ashishkumarone8.workers.dev` and save. Keep existing entries. Omit the trailing slash and portal fragments such as `#doctor` and `#staff`. For another host or local port, use **Copy address** in the administrator's Google settings to get its exact origin. See [Google's setup guide](https://developers.google.com/identity/gsi/web/guides/get-google-api-clientid).
 3. Allow the change to propagate, reopen the portal and try again. Email and password sign-in remains available.
 
 To use your own Web client, open **Administration → Registrations → Google settings** and enter only its public client ID. An empty value disables the button. Setting `GOOGLE_CLIENT_ID` on the server overrides that field. The default button requires no client secret.
@@ -123,9 +123,28 @@ A scheduled token appears in **My tokens** and in the assigned team's **Schedule
 - The desktop server checks timers every five seconds. Hosted timers advance on clinic requests. Leave the staff, doctor or display tab active for timely automatic recalls. Closing every clinic screen can defer the next check.
 - Open **Reports, prescription & routing**. Save diagnosis, medicines, dosage, notes and follow-up date before finishing. Download the PDF or print it. To send the same token onward select the destination and **Finish & route**.
 
+### SMS to the booking number
+
+Patients can opt in under **Mobile number** when booking online. SmartOPD sends a booking confirmation and one reminder when the queue first reaches three or two patients ahead, including anyone currently being seen. A patient who books with two or three ahead receives one combined message. Scheduled bookings receive confirmation at booking time and become eligible for a reminder when they join the line.
+
+The SMS checkbox appears only when the server has a Twilio SMS sender and an explicit budget. Web Push works independently through **Enable alerts** on the booking device. A phone number alone cannot receive Web Push.
+
+1. Set up an SMS-capable Twilio sender for delivery to Indian mobile numbers. Check the [India messaging guidelines](https://www.twilio.com/en-us/guidelines/in/sms) and [SMS rates](https://www.twilio.com/en-us/sms/pricing/in) for your account before enabling delivery.
+2. Set the four values below as secrets on the `smartopd` Cloudflare Worker, or environment variables for the desktop server. Keep credentials out of Git, browser code and chat.
+3. Use a consenting test number. Check the [Twilio message log](https://console.twilio.com/us1/monitor/logs/sms) for delivery status. The app confirms the booking even if a provider rejects a message.
+
+| Server setting | Value |
+| --- | --- |
+| `TWILIO_ACCOUNT_SID` | Twilio account SID starting with AC |
+| `TWILIO_AUTH_TOKEN` | Private account authentication token |
+| `TWILIO_SMS_FROM` | SMS-capable sender number with + and country code |
+| `TWILIO_SMS_DAILY_LIMIT` | Maximum attempts across the installation per UTC day. Zero or missing disables SMS. |
+
+Each number is limited to four SMS attempts per UTC day. The checkbox starts unchecked. Editing the number clears consent. Changing the number at reception revokes further texts for that booking. Walk-ins and old bookings without consent receive no texts. Messages contain the token number and, when relevant, the scheduled time or queue position. They omit patient names, medical details and private tracking links. The sender accepts only the saved booking number. This demo relies on self-confirmation of number ownership. Use verified recipients before opening paid messaging to the public.
+
 ### Optional WhatsApp reminder
 
-WhatsApp is **off by default**. No SMS is sent automatically. The sound, on-screen and Web Push alerts work independently, even if the patient has no WhatsApp account or delivery fails.
+WhatsApp is **off by default** and has its own consent and daily limit. The sound, on-screen and Web Push alerts work independently, even if the patient has no WhatsApp account or delivery fails.
 
 To enable WhatsApp later, connect an approved Twilio WhatsApp sender and [approved utility template](https://www.twilio.com/docs/content/send-templates-created-with-the-content-template-builder). Use one variable for the token number, for example `SmartOPD token #{{1}} has 2 patients ahead. Please get ready.` The message omits the patient's name, medical details and private tracking link. Provider fees can apply.
 
