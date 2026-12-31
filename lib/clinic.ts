@@ -1,4 +1,4 @@
-import { lastDate, slots, slotCapacity, startTime } from "./schedule.ts";
+import { lastDate, slots, slotExpired, startTime } from "./schedule.ts";
 import { issue, verify } from "./captcha.ts";
 import { passwordHash, verifyHash, timingSafeEqual } from "#password";
 import { authorizeGoogle, exchangeGoogle, redirectClient, webClientId } from "./google.ts";
@@ -17,6 +17,7 @@ export { smsConfig, whatsappConfig, drainJobs } from "./delivery.ts";
 // Shared by the hosted Worker and the standalone Node server.
 export type Row = { id: string; revision: number; value: string };
 export type Store = {
+  activity?: { flow?: string; reason?: string };
   config?: Settings;
   client?: string;
   countHit?(bucket: string, window: number): Promise<number>;
@@ -46,6 +47,7 @@ export type Store = {
 };
 export type Status =
   | "scheduled"
+  | "expired"
   | "waiting"
   | "called"
   | "completed"
@@ -196,6 +198,7 @@ export type Snapshot = {
   setup: boolean;
   staff: boolean;
   portal: Role;
+  blockedBy?: Role;
   me?: Profile;
   members?: Profile[];
   patients?: Profile[];
@@ -206,9 +209,11 @@ export type Snapshot = {
 };
 export class ClinicError extends Error {
   status: number;
-  constructor(message: string, status = 400) {
+  reason?: string;
+  constructor(message: string, status = 400, reason?: string) {
     super(message);
     this.status = status;
+    this.reason = reason;
   }
 }
 export const today = (now = Date.now()) =>
@@ -374,8 +379,13 @@ async function change(
       continue;
     }
     const before: Queue = JSON.parse(row.value);
+    // Persist timer transitions even if the following action is rejected.
+    // A stale Next must never call a different patient after an expiry.
+    if (advanceQueue(q)) {
+      await commitQueue(store, row, before, q);
+      continue;
+    }
     if (receipt && repeated(q, receipt)) return false;
-    releaseDue(q);
     update(q, row.revision);
     if (JSON.stringify(q) === row.value) return false;
     if (receipt) q.requests = [...(q.requests || []).slice(-127), receipt];
@@ -397,7 +407,7 @@ async function readQueues(store: Store): Promise<Row[]> {
   for (const row of rows) {
     const q: Queue = JSON.parse(row.value);
     const next = q.date !== today() ? rollover(q) :
-      releaseDue(q) || expire(q) ? q : undefined;
+      advanceQueue(q) ? q : undefined;
     if (!next) continue;
     if (await commitQueue(store, row, JSON.parse(row.value), next)) {
       row.value = JSON.stringify(next);
@@ -481,7 +491,7 @@ type Account = {
   password: string;
   failures: number;
   lockedUntil: number;
-  sessions: { hash: string; until: number }[];
+  sessions: { hash: string; until: number; adminTab?: string }[];
 };
 type Directory = {
   accounts: Account[];
@@ -625,15 +635,11 @@ async function access(
   local: boolean,
 ) {
   const action = String(data.action);
-  const role: Role =
-    data.portal === "admin"
-      ? "admin"
-      : data.portal === "doctor"
-        ? "doctor"
-        : data.portal === "staff" || data.staff === true
-          ? "staff"
-          : "patient";
-  const cookieName = "smartopd_" + role;
+  const role: Role = data.portal === "admin" || data.portal === "doctor" ||
+    data.portal === "staff" ? data.portal : "patient";
+  // One login across tabs. Google challenges still belong to their own portal.
+  const cookieName = "smartopd_session";
+  const challengeCookie = "smartopd_" + role;
   const readCookie = (name: string) =>
     req.headers
       .get("cookie")
@@ -682,10 +688,11 @@ async function access(
         403,
       );
   }
-  // A tab-specific key prevents an open staff or patient tab from inheriting admin privileges.
-  const sessionHash = (raw: string) =>
-    digest(role === "admin" ? raw + ":" + String(data.adminKey) : raw);
+  const sessionHash = (raw: string) => digest("session:" + raw);
+  const adminTab = (raw: string) => digest(raw + ":" + String(data.adminKey));
   const hash = session ? await sessionHash(session) : "";
+  const tab = role === "admin" && session && validKey(data.adminKey)
+    ? await adminTab(session) : undefined;
   const isGoogle = action === "google" || action === "link-google";
   const managed = store.config?.google;
   const redirect = redirectClient(managed, new URL(req.url).origin);
@@ -700,13 +707,16 @@ async function access(
     const dir = directory(row?.value);
     const googleClient = managed?.client ?? dir.googleClient;
     const now = Date.now();
-    let user = dir.accounts.find(
-      (u) =>
-        u.role === role &&
-        (role !== "admin" || (u.admin && validKey(data.adminKey))) &&
-        !u.pending &&
-        u.sessions.some((s) => s.hash === hash && s.until > now),
-    );
+    const active = hash ? dir.accounts.find(u => !u.pending &&
+      u.sessions.some(s => s.hash === hash && s.until > now)) : undefined;
+    const blockedBy = active && active.role !== role ? active.role : undefined;
+    if (blockedBy && action !== "read")
+      throw new ClinicError("Sign out of the active portal before switching roles.", 403, "wrong_portal");
+    // Recognizing an admin cookie can block a second login, but only the
+    // original tab may read or change administrator data.
+    let user = active && !blockedBy && (role !== "admin" ||
+      (active.admin && tab && active.sessions.some(s => s.hash === hash && s.adminTab === tab)))
+      ? active : undefined;
     const admin = dir.accounts.find((u) => u.admin);
     const same = (email: string) =>
       dir.accounts.find((a) => a.email === email && a.role === role);
@@ -735,15 +745,15 @@ async function access(
             role, hash: nonce, until: now + 600000,
             oauth: { state, redirect: redirect.redirect, client: googleClient, session: link ? hash : undefined },
           });
-          setCookie(cookieName + "_oauth", verifier, 600);
+          setCookie(challengeCookie + "_oauth", verifier, 600);
         } else {
           const token = secret();
           challenge = await digest(token);
           dir.challenges.push({ role, hash: challenge, until: now + 600000 });
-          setCookie(cookieName + "_challenge", token, 600);
+          setCookie(challengeCookie + "_challenge", token, 600);
         }
       } else if (isGoogle) {
-        const token = readCookie(cookieName + (codeFlow ? "_oauth" : "_challenge"));
+        const token = readCookie(challengeCookie + (codeFlow ? "_oauth" : "_challenge"));
         const proof = await digest(codeFlow ? "nonce:" + token : token);
         const attempt = dir.challenges.find(c => c.hash === proof && c.role === role);
         if (!token || !googleClient || !attempt || !!attempt.oauth !== codeFlow)
@@ -801,9 +811,9 @@ async function access(
             403,
           );
       } else if (action === "logout") {
-        if (user) user.sessions = user.sessions.filter((s) => s.hash !== hash);
+        if (active) active.sessions = active.sessions.filter((s) => s.hash !== hash);
         user = undefined;
-        // Revoke legacy patient sessions above, then forget the independent device key.
+        // Patient logout also clears the independent anonymous booking identity.
         setCookie(role === "patient" ? "smartopd_device" : cookieName, "", 0);
       } else if (
         action === "google-client" ||
@@ -981,6 +991,7 @@ async function access(
           .slice(-4);
         login.sessions.push({
           hash: await sessionHash(raw),
+          adminTab: role === "admin" ? await adminTab(raw) : undefined,
           until: now + lifetime * 1000,
         });
         user = login;
@@ -994,6 +1005,7 @@ async function access(
     // An anonymous visit never creates an account or grants a staff session.
     if (
       !user &&
+      !blockedBy &&
       role === "patient" &&
       data.portal !== "display" &&
       !operations.has(action)
@@ -1012,6 +1024,7 @@ async function access(
     }
     return {
       role,
+      blockedBy,
       user,
       setup: !dir.accounts.some((a) => a.admin),
       legacy: !!admin && !admin.email,
@@ -1044,13 +1057,22 @@ function rollover(q: Queue): Queue {
       v.visitDate >= fresh.date &&
       (v.status === "scheduled" || v.visitDate > q.date),
   );
-  releaseDue(fresh);
+  advanceQueue(fresh);
   return fresh;
 }
-function releaseDue(q: Queue) {
-  if (!q.reservations?.length) return false;
+function advanceQueue(q: Queue) {
   const now = Date.now();
-  const due = q.reservations
+  let changed = false;
+  function expireSlot(v: Visit) {
+    v.status = "expired";
+    delete v.deadline;
+    log(q, "Expired booking for " + v.visitDate + " at " + v.slot, undefined, v, true);
+    changed = true;
+  }
+  for (const v of q.visits) {
+    if (slotExpired(v, now)) expireSlot(v);
+  }
+  const due = (q.reservations || [])
     .filter(
       (v) =>
         v.status === "scheduled" &&
@@ -1059,16 +1081,24 @@ function releaseDue(q: Queue) {
         startTime(q.date, v.slot) <= now,
     )
     .sort((a, b) => a.slot!.localeCompare(b.slot!) || a.number - b.number);
-  if (!due.length) return false;
-  const keys = new Set(due.map((v) => v.key));
-  q.reservations = q.reservations.filter((v) => !keys.has(v.key));
+  if (due.length) {
+    const keys = new Set(due.map((v) => v.key));
+    q.reservations = q.reservations!.filter((v) => !keys.has(v.key));
+    changed = true;
+  }
   for (const v of due) {
+    // A quiet clinic may receive its first request after the entire window.
+    if (slotExpired(v, now)) {
+      expireSlot(v);
+      q.visits.push(v);
+      continue;
+    }
     v.status = "waiting";
     v.joinedAt = startTime(q.date, v.slot!);
     position(q.visits, v);
     log(q, "Scheduled visit joined the queue", undefined, v, true);
   }
-  return true;
+  return advanceRecall(q, now) || changed;
 }
 function bookingWindow(q: Queue, input: Input, immediate: boolean) {
   const date = input.visitDate === undefined ? q.date : input.visitDate;
@@ -1083,26 +1113,25 @@ function bookingWindow(q: Queue, input: Input, immediate: boolean) {
   )
     throw new ClinicError(
       "Choose a visit date from today through " + lastDate(q.date) + ".",
+      400, "invalid_date",
     );
   if (slot === "now" && date === q.date) return { date, slot: undefined };
   if (immediate)
     throw new ClinicError(
       "Emergency tokens and walk-ins must join today’s queue immediately.",
+      400, "immediate_only",
     );
   if (typeof slot !== "string" || !slots.includes(slot))
-    throw new ClinicError("Choose an available time slot for this date.");
+    throw new ClinicError("Choose an available time slot for this date.", 400, "invalid_slot");
   if (startTime(date, slot) <= Date.now())
     throw new ClinicError(
       "That slot has started. Choose another time or join now.",
-      409,
+      409, "slot_closed",
     );
-  const count =
-    q.reservations?.filter(
-      (v) =>
-        v.status === "scheduled" && v.visitDate === date && v.slot === slot,
-    ).length || 0;
-  if (count >= slotCapacity(q.minutes))
-    throw new ClinicError("That time slot is full. Choose another time.", 409);
+  // This check runs again against the winning revision on every write retry.
+  if (q.reservations?.some(v =>
+    v.status === "scheduled" && v.visitDate === date && v.slot === slot))
+    throw new ClinicError("That time slot is full. Choose another time.", 409, "slot_taken");
   return { date, slot };
 }
 function log(
@@ -1115,30 +1144,30 @@ function log(
   const entries = (q.audit ??= []);
   entries.push({
     action,
-    by: automatic ? "Queue timer" : who?.name || "Ticket holder",
+    by: automatic ? "Queue timer" : !who || who.role === "patient" ? "Ticket holder" : who.name,
     role: automatic ? "system" : who?.role || "guest",
     number: visit?.number,
     at: Date.now(),
   });
   if (entries.length > 2000) entries.splice(0, entries.length - 2000);
 }
-function expire(q: Queue) {
+function advanceRecall(q: Queue, now: number) {
   const current = q.visits.find((v) => v.status === "called");
   if (
     !current ||
     q.paused ||
     !current.deadline ||
     current.responded ||
-    Date.now() < current.deadline
+    now < current.deadline
   )
     return false;
   if ((current.recalls || 0) < 2) {
     current.recalls = (current.recalls || 0) + 1;
-    current.deadline = Date.now() + (q.recallMinutes || 2) * 60000;
+    current.deadline = now + (q.recallMinutes || 2) * 60000;
     log(q, "Recall " + current.recalls, undefined, current, true);
   } else {
     current.status = "missed";
-    current.missed = Date.now();
+    current.missed = now;
     delete current.deadline;
     log(q, "Marked missed", undefined, current, true);
   }
@@ -1382,12 +1411,14 @@ async function mutate(
         !user ||
         !ticket ||
         ticket.owner !== user.id ||
-        !["completed", "cancelled"].includes(ticket.status)
+        !["completed", "cancelled", "expired"].includes(ticket.status)
       )
         throw new ClinicError("This visit cannot be hidden.", 403);
       delete ticket.owner;
       return;
     }
+    if (ticket?.status === "expired")
+      throw new ClinicError("This token has expired. Book a new token.", 409, "token_expired");
     if (action === "book" || action === "walk-in") {
       if (ticket) return; // Repeating a request with the same private key is safe.
       if (!validKey(data.key))
@@ -1399,7 +1430,7 @@ async function mutate(
         );
       if (data.hospital !== undefined && data.hospital !== (q.hospital || base))
         throw new ClinicError("Choose a doctor at the selected hospital.", 409);
-      if (q.paused) throw new ClinicError("Booking is paused.", 409);
+      if (q.paused) throw new ClinicError("Booking is paused.", 409, "queue_paused");
       if (action === "book" && role !== "patient")
         throw new ClinicError("Choose the patient portal to book.", 403);
       const details = patientDetails(data, action === "book");
@@ -1432,7 +1463,7 @@ async function mutate(
       )
         throw new ClinicError(
           "These details already have a token. Check My tokens or contact reception.",
-          409,
+          409, "duplicate_patient",
         );
       const visit: Visit = {
         key: data.key,
@@ -1488,14 +1519,14 @@ async function mutate(
         !ticket ||
         !["waiting", "skipped", "scheduled"].includes(ticket.status)
       )
-        throw new ClinicError("This token cannot be cancelled.", 409);
+        throw new ClinicError("This token cannot be cancelled.", 409, "not_cancellable");
       ticket.status = "cancelled";
       delete ticket.files;
       log(
         q,
         reserved
           ? "Cancelled booking for " + ticket.visitDate + " at " + ticket.slot
-          : "Cancelled",
+          : ticket.priority === "Emergency" ? "Cancelled emergency token" : "Cancelled",
         user,
         ticket,
       );
@@ -1566,13 +1597,17 @@ async function mutate(
           !["Emergency", "Senior citizen", "Pregnancy", ""].includes(reason)
         )
           throw new ClinicError("Select a waiting patient and reason.");
+        const requested = ticket.emergencyRequested;
         ticket.priority = reason || undefined;
         v.splice(v.indexOf(ticket), 1);
         delete ticket.emergencyRequested;
         position(v, ticket);
         log(
           q,
-          reason ? "Priority · " + reason : "Returned to regular queue",
+          requested
+            ? reason === "Emergency" ? "Confirmed emergency priority"
+              : "Emergency request reviewed · " + (reason || "Regular queue")
+            : reason ? "Priority · " + reason : "Returned to regular queue",
           user,
           ticket,
         );
@@ -1845,11 +1880,6 @@ function snapshot(
     const q: Queue = JSON.parse(value);
     const reservations = q.reservations || [];
     const planned = reservations.filter((v) => v.status === "scheduled");
-    const totals = new Map<string, number>();
-    for (const v of planned) {
-      const key = v.visitDate + " " + v.slot;
-      totals.set(key, (totals.get(key) || 0) + 1);
-    }
     const visits = [...q.visits, ...reservations];
     const bookingHours = operator ? Array<number>(24).fill(0) : undefined;
     if (bookingHours) {
@@ -1897,9 +1927,7 @@ function snapshot(
       ...doctorInfo(q),
       clock: Date.now(),
       bookingHours,
-      fullSlots: [...totals]
-        .filter(([, n]) => n >= slotCapacity(q.minutes))
-        .map(([k]) => k),
+      fullSlots: [...new Set(planned.map(v => v.visitDate + " " + v.slot))],
       upcoming:
         operator || (user?.role === "doctor" && user.code === q.code)
           ? planned
@@ -1960,6 +1988,7 @@ function snapshot(
     setup,
     staff,
     portal: role,
+    blockedBy: session.blockedBy,
     me: user && !user.id.startsWith("device-") ? profile(user) : undefined,
     legacy,
     googleClient,
@@ -2148,11 +2177,20 @@ export async function handleClinic(
     const { action } = data;
     if (
       typeof action !== "string" ||
+      (data.portal !== undefined && (typeof data.portal !== "string" ||
+        !["patient", "doctor", "staff", "admin", "display"].includes(data.portal))) ||
       (data.portal === "display" && action !== "read")
     )
       throw new ClinicError("Invalid operation.", 400);
     if (upload !== (action === "upload"))
       throw new ClinicError("Invalid upload.");
+    // Only fixed labels reach request logs. Never record request data or error text.
+    if (store.activity) {
+      if (action === "book") store.activity.flow = data.emergency === true ? "emergency" : "booking";
+      if (action === "walk-in") store.activity.flow = "walk_in";
+      if (action === "cancel") store.activity.flow = "cancellation";
+      if (action === "priority") store.activity.flow = "priority_review";
+    }
     if (store.countHit && store.client && action !== "read") {
       const auth = operations.has(action) || action === "captcha";
       const bucket = await digest((auth ? "auth:" : "operation:") + store.client);
@@ -2162,6 +2200,14 @@ export async function handleClinic(
         throw new ClinicError("Too many requests. Please wait a minute.", 429);
       }
     }
+    const ownerRequired = !!store.config?.ownerOnly && !store.config.isOwner;
+    if (ownerRequired && action === "setup")
+      throw new ClinicError(
+        "A valid site owner setup key is required.",
+        403,
+      );
+    const session = await access(req, headers, store, data, local);
+    if (session.blockedBy) return send(snapshot([], new Set(), session));
     if (action === "captcha") {
       if (data.portal !== "admin")
         throw new ClinicError("Administrator challenge only.", 403);
@@ -2172,13 +2218,6 @@ export async function handleClinic(
         );
       return send(await issue(store, data.adminKey, data.replaceChallenge));
     }
-    const ownerRequired = !!store.config?.ownerOnly && !store.config.isOwner;
-    if (ownerRequired && action === "setup")
-      throw new ClinicError(
-        "A valid site owner setup key is required.",
-        403,
-      );
-    const session = await access(req, headers, store, data, local);
     if (session.authorizationUrl) return send({ authorizationUrl: session.authorizationUrl });
     if (action === "challenge")
       return send({ challenge: session.challenge, googleClient: session.googleClient });
@@ -2196,6 +2235,7 @@ export async function handleClinic(
         throw new ClinicError("Invalid page.");
       const query = String(data.query || "").trim().toLowerCase().slice(0, 120);
       const hospital = user.role === "staff" ? user.hospital || base : String(data.hospital || "");
+      await tick(store);
       const rows = await store.page(action, hospital, base, query, limit, offset);
       const total = rows[0]?.total || 0;
       if (action === "records") return send({
@@ -2242,7 +2282,7 @@ export async function handleClinic(
     const cache = action === "read" && session.role === "patient" &&
       !session.user && !keys.size && store.versions ? store.cache : undefined;
     const cacheKey = async (rows: Pick<Row, "id" | "revision">[]) =>
-      "opd:directory:v1:" + await digest(JSON.stringify([
+      "opd:directory:v2:" + await digest(JSON.stringify([
         new URL(req.url).origin, today(), rows.map(r => [r.id, r.revision]).sort(),
       ]));
     const cached = cache && await cache.get(await cacheKey(await store.versions!()));
@@ -2270,8 +2310,10 @@ export async function handleClinic(
       result.history = await history(store, session.user.id);
     return send(result);
   } catch (error) {
-    if (error instanceof ClinicError)
+    if (error instanceof ClinicError) {
+      if (store.activity) store.activity.reason = error.reason;
       return send({ error: error.message }, error.status);
+    }
     console.error('{"event":"clinic_error"}');
     return send(
       { error: "Clinic data is temporarily unavailable. Please try again." },

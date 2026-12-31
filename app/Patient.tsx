@@ -21,6 +21,7 @@ import {
   DoctorPicker,
   minutes,
   number,
+  queueStatus,
   Receipt,
   type Tr,
 } from "./controls";
@@ -105,15 +106,11 @@ export function QueueCard({
         <ClinicDrawing />
         <div className="now">
           <div className="row live-line">
-            {t("Now serving", "अभी चल रहा है")}
-            <span className={"live " + (q.paused || offline ? "paused" : "")}>
+            {queueStatus(q, t)}
+            {(!q.paused || offline) && <span className={"live " + (offline ? "paused" : "")}>
               <i />
-              {offline
-                ? t("Offline", "ऑफ़लाइन")
-                : q.paused
-                  ? t("Paused", "रुकी है")
-                  : t("Live", "लाइव")}
-            </span>
+              {offline ? t("Offline", "ऑफ़लाइन") : t("Live", "लाइव")}
+            </span>}
           </div>
           <div className="big-number" key={q.served} aria-live="polite">
             {q.served ? (
@@ -255,6 +252,7 @@ export function BookCard({
   );
 }
 export function stateLabel(q: Summary, visit: Ticket, t: Tr) {
+  if (visit.status === "expired") return t("Token expired", "टोकन की समय सीमा समाप्त");
   if (visit.status === "scheduled") return t("Scheduled", "समय तय है");
   if (visit.status === "service")
     return (visit.serviceCalled ? "Proceed to " : "Waiting · ") + visit.stage;
@@ -328,8 +326,8 @@ export function MyTicket({
           {visit.status === "scheduled" && (
             <p>
               {t(
-                "Your token will join the queue at the start of this slot. This is your preferred window. The exact consultation time can change.",
-                "इस समय आपका टोकन कतार में जुड़ेगा। डॉक्टर से मिलने का समय बदल सकता है।",
+                "Your token joins the queue at the start of this slot and expires at the end if unused.",
+                "टोकन चुने हुए समय की शुरुआत में कतार में जुड़ेगा और उपयोग न होने पर अंत में समाप्त हो जाएगा।",
               )}
             </p>
           )}
@@ -466,7 +464,7 @@ export function AllTokens({
               )}
               {v.fee && <Documents doc={feePage(v.fee, q, v.name, v.number)} />}
             </div>
-            {v.status === "completed" || v.status === "cancelled" ? (
+            {["completed", "cancelled", "expired"].includes(v.status) ? (
               <button className="text" onClick={() => remove(v.key)}>
                 {t("Forget", "हटाएँ")}
               </button>
@@ -541,8 +539,8 @@ export function Help({ q, t }: { q: Summary; t: Tr }) {
     [
       t("What if I miss my turn?", "अगर मेरी बारी छूट जाए?"),
       t(
-        "Contact reception to rejoin at the end of the line. If you no longer need your visit, cancel your waiting token from My tokens. Live queues restart at midnight, India time. Scheduled visits remain booked for their selected date.",
-        "फिर जुड़ने के लिए रिसेप्शन से संपर्क करें। ज़रूरत न होने पर टोकन रद्द करें। कतार हर दिन भारतीय समयानुसार आधी रात को फिर शुरू होती है।",
+        "Ask reception to rejoin the line before your slot ends. An expired token cannot rejoin. Book a new token instead. Live queues restart at midnight IST.",
+        "समय समाप्त होने से पहले दोबारा कतार में जुड़ने के लिए रिसेप्शन से संपर्क करें। समय सीमा समाप्त होने पर नया टोकन बुक करें। कतार भारतीय समयानुसार आधी रात को फिर शुरू होती है।",
       ),
     ],
   ];

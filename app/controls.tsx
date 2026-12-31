@@ -90,6 +90,13 @@ export function useBackStep(step: (() => void) | null) {
 }
 export const Message = React.createContext("");
 export type Tr = (en: string, hi: string) => string;
+export function queueStatus(q: Summary, t: Tr = en => en) {
+  if (q.paused) return t("Queue paused", "कतार रुकी है");
+  if (q.served !== null) return t("Now serving", "अभी चल रहा है");
+  return q.waiting.length
+    ? t("Awaiting call", "बुलावे का इंतज़ार")
+    : t("Queue empty", "कतार खाली है");
+}
 export type Run = (
   action: string,
   params?: Record<string, unknown>,
@@ -105,7 +112,7 @@ export const minutes = (q: Summary, n?: number) =>
   ((q.served === null ? 0 : 1) +
     (n === undefined ? q.waiting.length : Math.max(q.waiting.indexOf(n), 0))) *
     q.minutes +
-  Math.max(0, Math.ceil(((q.delayUntil || 0) - Date.now()) / 60000));
+  Math.max(0, Math.ceil(((q.delayUntil || 0) - q.clock) / 60000));
 export function Modal({
   title,
   close,
@@ -287,15 +294,16 @@ export function BookingForm({
   const [selectedDay, setDay] = useState<string>();
   const day = selectedDay ?? queue?.date ?? "";
   const [slot, setSlot] = useState("now");
-  const available = queue
+  const validDay = !!queue && day >= queue.date && day <= lastDate(queue.date);
+  const available = queue && validDay
     ? slots.filter(
         (s) =>
           startTime(day, s) > queue.clock &&
           !queue.fullSlots.includes(day + " " + s),
       )
     : [];
-  const validSlot =
-    slot === "now" ? day === queue?.date : available.includes(slot);
+  const validSlot = validDay &&
+    (slot === "now" ? day === queue?.date : available.includes(slot));
   const [urgent, setUrgent] = useState<Booking>();
   const id = useRef("");
   const fingerprint = useRef("");
@@ -459,6 +467,8 @@ export function BookingForm({
                   required
                   value={validSlot ? slot : ""}
                   onChange={(e) => {
+                    // Keep an explicitly chosen slot on its original date across midnight.
+                    setDay(e.target.value === "now" ? undefined : day);
                     setSlot(e.target.value);
                     setError("");
                   }}
@@ -472,10 +482,10 @@ export function BookingForm({
                   {slots.map((s) => (
                     <option key={s} value={s} disabled={!available.includes(s)}>
                       {slotLabel(s)}
-                      {queue.fullSlots.includes(day + " " + s)
-                        ? t(" · Full", " · भरा है")
-                        : startTime(day, s) <= queue.clock
-                          ? t(" · Past", " · बीत गया")
+                      {startTime(day, s) <= queue.clock
+                        ? t(" · Closed", " · बंद")
+                        : queue.fullSlots.includes(day + " " + s)
+                          ? t(" · Full", " · भरा है")
                           : ""}
                     </option>
                   ))}
@@ -483,11 +493,12 @@ export function BookingForm({
               </label>
             </div>
             <small className="slot-note" aria-live="polite">
-              {day &&
-              day >= queue.date &&
-              day <= lastDate(queue.date) &&
-              day !== queue.date &&
-              !available.length
+              {slot && !validSlot
+                ? t(
+                    "This time is no longer available. Choose another slot.",
+                    "यह समय अब उपलब्ध नहीं है। दूसरा समय चुनें।",
+                  )
+                : validDay && day !== queue.date && !available.length
                 ? t(
                     "No slots left for this date. Choose another day.",
                     "इस दिन के लिए समय उपलब्ध नहीं है। दूसरी तारीख चुनें।",
@@ -502,8 +513,8 @@ export function BookingForm({
                         " दिनों के लिए समय चुनें। सभी समय भारतीय मानक समय में हैं।",
                     )
                   : t(
-                      "Your token joins the queue at the start of the slot (IST). Consultation times may vary.",
-                      "चुने हुए समय (IST) पर टोकन कतार में जुड़ेगा। डॉक्टर से मिलने का समय बदल सकता है।",
+                      "Your token joins the queue at the start of the slot and expires at the end if unused. All times are IST.",
+                      "टोकन चुने हुए समय की शुरुआत में कतार में जुड़ेगा और उपयोग न होने पर अंत में समाप्त हो जाएगा। सभी समय IST में हैं।",
                     )}
             </small>
           </div>
@@ -517,7 +528,7 @@ export function BookingForm({
           type="submit"
           value="regular"
           className="primary full"
-          disabled={disabled || busy}
+          disabled={disabled || busy || (!!queue && !validSlot)}
         >
           <Ticket size={21} />
           {busy
@@ -662,7 +673,7 @@ export function ScheduledVisits({
     <details className="card planned-list">
       <summary>Scheduled visits ({visits.length})</summary>
       <p className="muted small">
-        Tokens enter the live queue when their preferred window starts.
+        Tokens join the live queue at the start of their slot and expire at the end if unused.
       </p>
       {visits.map((v) => (
         <div key={v.visitDate + "-" + v.number} className="row visit">

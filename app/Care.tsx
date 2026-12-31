@@ -25,7 +25,7 @@ import { Documents, feePage, summaryPage } from "./Documents";
 export const services = ["Blood Test", "ECG", "X-Ray", "Pharmacy"];
 type Desk = { q: Summary; run: Run; busy: boolean };
 export function Delay({ q }: { q: Summary }) {
-  const left = Math.ceil(((q.delayUntil || 0) - Date.now()) / 60000);
+  const left = Math.ceil(((q.delayUntil || 0) - q.clock) / 60000);
   return left > 0 ? (
     <div className="delay row" role="status">
       <Clock3 />
@@ -35,7 +35,7 @@ export function Delay({ q }: { q: Summary }) {
 }
 export function Timing({ q, run, busy }: Desk) {
   const [open, set] = useState(false);
-  const on = (q.delayUntil || 0) > Date.now();
+  const on = (q.delayUntil || 0) > q.clock;
   return (
     <div className="timing row actions">
       {([15, 20] as const).map((n) => {

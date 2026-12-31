@@ -156,6 +156,7 @@ export default function App() {
   const [data, setData] = useState<Snapshot>(),
     [code, setCode] = useState("DOC101"),
     [screen, setScreen] = useState<Page>("home");
+  const [hourStart, setHourStart] = useState(0);
   const [mail, setMail] = useState(false);
   const [modal, setModal] = useState(""),
     [notice, setNotice] = useState(""),
@@ -178,6 +179,7 @@ export default function App() {
     generation = useRef(0),
     lock = useRef(false);
   const pendingRead = useRef(false),
+    refreshAfterWrite = useRef(false),
     [cancelKey, setCancelKey] = useState("");
   const channel = useRef<BroadcastChannel | null>(null),
     audio = useRef<AudioContext | null>(null),
@@ -187,7 +189,8 @@ export default function App() {
   const t: Tr = (en, hindi) =>
     hi && screen !== "staff" && screen !== "admin" ? hindi : en;
   const role = roleOf(screen);
-  const me = role !== "patient" && data?.portal === role ? data?.me : undefined;
+  const me = role !== "patient" && data?.portal === role && data.me?.role === role
+    ? data.me : undefined;
   const q =
     data?.doctors.find(
       (r) => r.code === (role === "doctor" ? me?.code : code),
@@ -197,7 +200,7 @@ export default function App() {
         ? data?.tickets || []
         : [],
     active = visits.filter(
-      (v) => !["completed", "cancelled"].includes(v.status),
+      (v) => !["completed", "cancelled", "expired"].includes(v.status),
     );
   const alertVisits = active.filter(
     (v) =>
@@ -205,6 +208,7 @@ export default function App() {
       turn(data!.doctors.find((q) => q.code === v.code)!, v),
   );
   const chosen = active.filter((v) => v.code === q?.code);
+  const expired = visits.find(v => v.code === q?.code && v.key === picked && v.status === "expired");
   const mine =
     picked === "new"
       ? undefined
@@ -298,6 +302,7 @@ export default function App() {
             "Recall 2 of 2",
             "Get ready",
             "Token skipped",
+            "Token expired",
             "Visit completed",
           ].includes(label)
         ) {
@@ -323,9 +328,12 @@ export default function App() {
   );
   const sync = useCallback(
     async (manual = false, automatic = false) => {
+      if (lock.current) {
+        refreshAfterWrite.current = true;
+        return;
+      }
       if (
         page.current === "home" ||
-        lock.current ||
         (automatic && pendingRead.current)
       )
         return;
@@ -356,6 +364,18 @@ export default function App() {
     },
     [accept, toast],
   );
+  // All slot boundaries (and midnight) fall on an IST hour. Close the
+  // booking form at the boundary even while the next poll is in flight.
+  const serverClock = data?.doctors[0]?.clock;
+  useEffect(() => {
+    if (!serverClock) return;
+    const delay = 3600000 - ((serverClock + 19800000) % 3600000);
+    const id = window.setTimeout(() => {
+      setHourStart(serverClock + delay);
+      void sync();
+    }, delay);
+    return () => window.clearTimeout(id);
+  }, [serverClock, sync]);
   function selectDoctor(next: string) {
     setCode(next);
     save("doctor", next);
@@ -507,7 +527,7 @@ export default function App() {
       hi && screen !== "staff" && screen !== "admin" ? "hi" : "en";
   }, [hi, screen]);
   const run: Run = async (action, params = {}, message = "") => {
-    if (lock.current || !q) return false;
+    if (lock.current || (!q && action !== "logout")) return false;
     lock.current = true;
     pendingRead.current = false;
     ++generation.current;
@@ -515,27 +535,21 @@ export default function App() {
     setNotice("");
     const target = page.current;
     const tabKey = target === "admin" ? adminKey.current : undefined;
-    const optimistic = action === "pause" || action === "listing";
-    if (data && optimistic) {
-      setData({ ...data, doctors: data.doctors.map(d => d.code === q.code
-        ? action === "pause" ? { ...d, paused: !d.paused } : { ...d, hidden: !!params.hidden }
-        : d) });
-    }
     let refresh = false;
     try {
       const next = await request({
         action,
-        portal: roleOf(target),
+        portal: action === "logout" && data?.blockedBy ? data.blockedBy : roleOf(target),
         adminKey: tabKey,
-        code: q.code,
-        round: q.round,
-        revision: q.revision,
-        keys: roleOf(target) === "patient" ? keys.current : [],
+        code: q?.code,
+        round: q?.round,
+        revision: q?.revision,
+        keys: roleOf(target) === "patient" && !data?.blockedBy ? keys.current : [],
         ...(action === "book"
           ? {
               subscription: await currentSubscription(),
               mail,
-              hospital: q.hospital,
+              hospital: q?.hospital,
             }
           : {}),
         ...params,
@@ -555,7 +569,7 @@ export default function App() {
       if (action === "logout") {
         setModal("");
         setPicked("");
-        if (role === "patient") {
+        if (role === "patient" && !data?.blockedBy) {
           remember([]);
           save("notify", "no");
           alerts.refresh();
@@ -573,7 +587,7 @@ export default function App() {
             );
           }
         }
-        if (role === "patient" && audio.current) {
+        if (role === "patient" && !data?.blockedBy && audio.current) {
           void audio.current.close();
           audio.current = null;
           setSound(false);
@@ -581,6 +595,7 @@ export default function App() {
       }
       if (
         page.current === target &&
+        next.portal === roleOf(target) &&
         (target !== "admin" || tabKey === adminKey.current)
       )
         accept(next);
@@ -589,8 +604,6 @@ export default function App() {
       channel.current?.postMessage("changed");
       return true;
     } catch (error) {
-      if (optimistic && target === page.current &&
-          (target !== "admin" || tabKey === adminKey.current)) setData(data);
       toast(
         error instanceof Error ? error.message : "Could not update the queue.",
       );
@@ -599,7 +612,8 @@ export default function App() {
     } finally {
       lock.current = false;
       setBusy(false);
-      if (refresh) void sync();
+      if (refresh || refreshAfterWrite.current) void sync();
+      refreshAfterWrite.current = false;
     }
   };
   const reportTarget = useRef("");
@@ -831,6 +845,17 @@ export default function App() {
               <Install />
             </footer>
           </>
+        ) : data?.blockedBy && data.portal === role ? (
+          <main className="container tokens">
+            <section className="card blank">
+              <h2>{titles[data.blockedBy]} is signed in</h2>
+              <p>Sign out before opening the {titles[role]} portal in this browser.</p>
+              <button className="primary" disabled={busy || offline}
+                onClick={() => run("logout")}>
+                Sign out of {titles[data.blockedBy]}
+              </button>
+            </section>
+          </main>
         ) : q && data && data.portal === role ? (
           <React.Fragment>
             {modal === "account" && me && (
@@ -1023,7 +1048,7 @@ export default function App() {
                     <BookCard
                       smsReady={data.smsReady}
                       whatsappReady={data.whatsappReady}
-                      q={q}
+                      q={{ ...q, clock: Math.max(q.clock, hourStart) }}
                       t={t}
                       busy={busy}
                       offline={offline}
@@ -1042,6 +1067,10 @@ export default function App() {
                         )
                       }
                     >
+                      {expired && <p role="status" className="danger">
+                        {number(expired.number)} · {t("Token expired. Choose a new time to book again.",
+                          "टोकन की समय सीमा समाप्त हो गई। फिर से बुक करने के लिए नया समय चुनें।")}
+                      </p>}
                       {soundControl}
                       {data.me?.linked && data.mailReady && (
                         <label className="email-opt row">
@@ -1272,7 +1301,7 @@ export default function App() {
                       pendingRead.current = false;
                       if (!ticket.owned) remember([key, ...keys.current]);
                       accept(found);
-                      if (["completed", "cancelled"].includes(ticket.status))
+                      if (["completed", "cancelled", "expired"].includes(ticket.status))
                         close();
                       else open(ticket);
                     } catch {
@@ -1298,7 +1327,7 @@ export default function App() {
             {modal === "cancel" &&
               mine &&
               mine.key === cancelKey &&
-              mine.status !== "called" && (
+              ["scheduled", "waiting", "skipped"].includes(mine.status) && (
                 <Modal
                   title={
                     t("Cancel token ", "टोकन रद्द करें ") +

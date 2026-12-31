@@ -451,6 +451,104 @@ test("Only administrators assign staff and doctors. Roster access and queue chan
   await doc("next", ref(skipped.doctors[0]), 401);
 });
 
+test("A shared browser must sign out to switch portals, including direct API and OAuth requests", async () => {
+  const { setup, api, store } = harness();
+  const q = await setup();
+  const doctor = account(), staff = account();
+  await api("add-member", { ...doctor, kind: "doctor", assigned: q.code }, true);
+  await api("add-member", { ...staff, kind: "staff", hospital: q.hospital }, true);
+  const cookies = new Map();
+  const doc = actor(store, "doctor", cookies), desk = actor(store, "staff", cookies);
+  const patient = actor(store, "patient", cookies);
+  const input = booking(q);
+  await patient("book", input);
+  await doc("login", staff, 401);
+  await desk("login", doctor, 401);
+  for (const [role, current, credentials, other, second] of [
+    ["doctor", doc, doctor, desk, staff], ["staff", desk, staff, doc, doctor],
+  ]) {
+    assert.equal((await current("login", credentials)).me.role, role);
+    const signedIn = new Map(cookies);
+    for (const blocked of [other, patient, actor(store, "admin", cookies)]) {
+      const hidden = await blocked("read", { keys: [input.key], staff: true });
+      assert.equal(hidden.blockedBy, role);
+      assert.equal(hidden.me, undefined);
+      assert.deepEqual(hidden.tickets, []);
+      assert.deepEqual(hidden.doctors, []);
+    }
+    await other("login", second, 403);
+    await other("challenge", {}, 403);
+    await actor(store, "admin", cookies)("captcha", {}, 403);
+    await other("next", ref(q), 403);
+    await other("logout", {}, 403);
+    await patient("cancel", input, 403);
+    assert.equal((await current()).me.role, role);
+    const tv = await current("read", { portal: "display", keys: [input.key] });
+    assert.equal(tv.doctors[0].waiting.at(-1), 29);
+    assert.equal(tv.me, undefined);
+    assert.deepEqual(tv.tickets, []);
+    await current("logout");
+    assert.equal((await actor(store, role, signedIn)()).me, undefined);
+  }
+  assert.equal((await patient()).tickets[0].status, "waiting");
+});
+
+test("All five views agree on the live line and emergency review, cancellation and calls are audited once", async t => {
+  const store = openStore(":memory:");
+  t.after(() => store.close());
+  const admin = actor(store, "admin"), doc = actor(store, "doctor");
+  const desk = actor(store, "staff"), patient = actor(store, "patient");
+  const owner = account(), doctor = account(), staff = account();
+  await admin("setup", owner);
+  const q = (await admin("login", owner)).doctors[0];
+  await admin("add-member", { ...doctor, kind: "doctor", assigned: q.code });
+  await admin("add-member", { ...staff, kind: "staff", hospital: q.hospital });
+  await desk("login", staff);
+  await doc("login", doctor);
+  const compare = async () => {
+    const states = await Promise.all([patient(), doc(), desk(), admin(), patient("read", { portal: "display" })]);
+    const line = ({ revision, round, date, paused, waiting, served, fullSlots, delayUntil }) =>
+      ({ revision, round, date, paused, waiting, served, fullSlots, delayUntil });
+    const expected = line(states[0].doctors[0]);
+    for (const state of states) assert.deepEqual(line(state.doctors[0]), expected);
+    for (const v of states[0].tickets) {
+      for (const list of [states[1].doctors[0].roster, states[2].doctors[0].visits, states[3].doctors[0].visits]) {
+        assert.equal(list.find(item => item.number === v.number).status, v.status);
+      }
+    }
+    return states[3].doctors[0];
+  };
+  const normal = booking(q, "Routine Example");
+  const urgent = { ...booking(q, "Emergency Example"), emergency: true };
+  await patient("book", normal);
+  await patient("book", urgent);
+  await patient("book", urgent);
+  let latest = await compare();
+  assert.equal(latest.served, 24);
+  assert.equal(latest.waiting[0], 30);
+  await doc("priority", { ...ref(latest), number: 30, reason: "Emergency" });
+  await patient("cancel", normal);
+  await patient("cancel", normal, 409);
+  latest = await compare();
+  assert.ok(!latest.waiting.includes(29));
+  await desk("pause", ref(latest));
+  latest = await compare();
+  assert.equal(latest.paused, true);
+  await desk("pause", ref(latest));
+  await doc("next", ref(await compare()));
+  assert.equal((await compare()).served, 30);
+  await patient("cancel", urgent, 409);
+  const log = (await desk("audit")).events;
+  assert.deepEqual(log.filter(e => e.number === 29).map(e => e.action),
+    ["Cancelled", "Booked online"]);
+  assert.deepEqual(log.filter(e => e.number === 30).map(e => [e.action, e.role]), [
+    ["Called", "doctor"], ["Confirmed emergency priority", "doctor"],
+    ["Emergency requested online", "patient"],
+  ]);
+  for (const value of [normal.key, normal.name, urgent.key, urgent.name, urgent.phone])
+    assert.ok(!JSON.stringify(log).includes(value));
+});
+
 test("Two ahead counts actual waiting order and an active consultation", () => {
   const v = { number: 27, status: "waiting" };
   const queue = { paused: false, served: 45, waiting: [100, 27, 10] };
@@ -458,7 +556,7 @@ test("Two ahead counts actual waiting order and an active consultation", () => {
   assert.equal(turn({ ...queue, paused: true }, v), null);
   assert.equal(turn({ ...queue, served: null }, v), null);
   assert.equal(turn({ ...queue, served: null, waiting: [100, 10, 27] }, v), "two");
-  for (const status of ["missed", "skipped", "scheduled", "cancelled"])
+  for (const status of ["missed", "skipped", "scheduled", "cancelled", "expired"])
     assert.equal(turn(queue, { ...v, status }), null);
 });
 
@@ -1093,9 +1191,9 @@ test("Background SMS uses the current position, drops cancelled bookings and hon
   await drainJobs(store);
   assert.equal(calls.length, 2);
   const visitDate = new Date(Date.parse(q.date) + 86400000).toISOString().slice(0, 10);
-  for (const name of ["One", "Two", "Three"]) {
+  for (const [name, slot] of [["One", "12:00"], ["Two", "13:00"], ["Three", "14:00"]]) {
     await store.clean(Math.floor(Date.now() / 60000) - 1);
-    await patient("book", { ...booking(q, name), visitDate, slot: "12:00", sms: true });
+    await patient("book", { ...booking(q, name), visitDate, slot, sms: true });
     await drainJobs(store);
   }
   assert.equal(calls.length, 4);
@@ -1456,7 +1554,7 @@ test("Admin setup and login validate the visible code even if a CAPTCHA cookie i
     if (action === "setup") assert.equal(response.me, undefined);
     else assert.equal(response.me.role, "admin");
   }
-  assert.ok(jar.has("smartopd_admin"));
+  assert.ok(jar.has("smartopd_session"));
   assert.equal((await admin()).me.role, "admin");
   jar.clear();
   assert.equal((await admin()).me, undefined);
@@ -1685,45 +1783,148 @@ test("Date bounds, stale slots, duplicates and emergency rules are checked by th
   );
 });
 
-test("Concurrent slot requests respect capacity and cancelling releases a place without reusing its code", async (t) => {
+test("Only one concurrent booking wins a doctor slot. Cancellation releases it with a fresh token", async (t) => {
   const at = clinicClock(t, "2027-02-18T09:54");
   const { setup, store, api, command } = harness();
   const q = await setup();
-  const capacity = Math.max(1, Math.floor(60 / q.minutes));
   const slot = { visitDate: q.date, slot: "10:00" };
-  for (let i = 1; i < capacity; i++)
-    await api("book", { ...booking(q, "Reserved " + i), ...slot });
-  const first = actor(store, "patient");
-  const a = { ...booking(q, "First"), ...slot };
-  const both = await Promise.allSettled([
-    first("book", a),
-    api("book", { ...booking(q, "Second"), ...slot }),
-  ]);
-  assert.equal(both.filter((v) => v.status === "fulfilled").length, 1);
-  assert.match(
-    String(both.find((v) => v.status === "rejected").reason),
-    /time slot is full/,
-  );
+  const attempts = await Promise.all(Array.from({ length: 8 }, async (_, i) => {
+    const input = { action: "book", ...booking(q, "Patient " + i), ...slot };
+    const response = await handleClinic(new Request("https://example.test/api/clinic", {
+      method: "POST", headers: { "X-OPD": "1", "Content-Type": "application/json" },
+      body: JSON.stringify(input),
+    }), store);
+    return { status: response.status, body: await response.json() };
+  }));
+  assert.equal(attempts.filter(a => a.status === 200).length, 1);
+  for (const a of attempts.filter(a => a.status !== 200)) {
+    assert.equal(a.status, 409);
+    assert.match(a.body.error, /time slot is full/);
+  }
   const updated = (await api("read", {}, true)).doctors[0];
   assert.ok(updated.fullSlots.includes(q.date + " 10:00"));
-  assert.equal(updated.upcoming.length, capacity);
+  assert.equal(updated.upcoming.length, 1);
+  const other = (await api()).doctors[1];
+  await api("book", { ...booking(other), ...slot });
   const v = updated.upcoming[0];
-  await api("cancel", { ...ref(updated), key: v.key }, true);
+  const freed = await api("cancel", { ...ref(updated), key: v.key }, true);
+  assert.ok(!freed.doctors[0].fullSlots.includes(q.date + " 10:00"));
+  assert.ok(freed.doctors[1].fullSlots.includes(q.date + " 10:00"));
+  assert.match(freed.doctors[0].audit.at(-1).action, /Cancelled booking/);
   const replacement = await api("book", {
     ...booking(q, "New visitor"),
     ...slot,
   });
-  assert.equal(replacement.tickets[0].number, 29 + capacity);
+  assert.equal(replacement.tickets[0].number, 30);
   let now = (await api("read", {}, true)).doctors[0];
   await command(now, "reset");
   now = (await api("read", {}, true)).doctors[0];
   assert.deepEqual(now.waiting, []);
-  assert.equal(now.upcoming.length, capacity);
+  assert.equal(now.upcoming.length, 1);
   at("2027-02-18T10:01");
   const active = (await api("read", {}, true)).doctors[0];
-  assert.equal(active.waiting.length, capacity);
+  assert.equal(active.waiting.length, 1);
   assert.ok(!active.waiting.includes(v.number));
   assert.equal(active.upcoming.length, 0);
+});
+
+test("Slot start closes booking and slot end expires waiting tokens before a write, even when paused", async t => {
+  const at = clinicClock(t, "2027-02-18T09:59");
+  const { setup, api, store, rows } = harness();
+  const q = await setup();
+  const patient = actor(store, "patient"), desk = actor(store, "staff");
+  const staff = account();
+  await api("add-member", { ...staff, kind: "staff", hospital: q.hospital }, true);
+  await desk("login", staff);
+  const input = { ...booking(q), visitDate: q.date, slot: "10:00" };
+  const next = { ...booking(q, "Next slot"), visitDate: q.date, slot: "11:00" };
+  await patient("book", input);
+  await patient("book", next);
+  at("2027-02-18T10:00");
+  const closed = await patient("book", { ...input, ...booking(q, "Too late") }, 409);
+  assert.match(closed.error, /started/);
+  const live = (await desk()).doctors[0];
+  assert.equal(live.waiting.at(-1), 29);
+  await desk("pause", ref(live));
+  at("2027-02-18T10:59");
+  assert.equal((await patient()).tickets.find(v => v.key === input.key).status, "waiting");
+  at("2027-02-18T11:00");
+  const denied = await desk("check-in", input, 409);
+  assert.match(denied.error, /expired/);
+  const saved = JSON.parse(rows.get("q:" + q.code).value);
+  assert.equal(saved.visits.find(v => v.key === input.key).status, "expired");
+  await patient("cancel", input, 409);
+  await patient("respond", input, 409);
+  await patient("book", input, 409);
+  await desk("restore", input, 409);
+  await desk("payment", { ...input, method: "Cash", amount: 250 }, 409);
+  const state = await patient();
+  assert.equal(state.tickets.find(v => v.key === input.key).status, "expired");
+  assert.equal(state.tickets.find(v => v.key === next.key).status, "waiting");
+  const updated = (await desk()).doctors[0];
+  assert.deepEqual(updated.waiting, [25, 26, 27, 28, 30]);
+  assert.equal(updated.audit.filter(e => e.action.startsWith("Expired booking")).length, 1);
+  assert.equal(updated.audit.find(e => e.action.startsWith("Expired booking")).role, "system");
+  await patient("forget", input);
+  assert.equal((await patient()).tickets.length, 1);
+});
+
+test("After an idle hour a reservation expires directly and never triggers a turn or a live queue entry", async t => {
+  const at = clinicClock(t, "2027-02-18T15:59");
+  const { setup, api, store, password } = harness();
+  const q = await setup();
+  const patient = actor(store, "patient");
+  const input = { ...booking(q), visitDate: q.date, slot: "16:00" };
+  await patient("book", input);
+  at("2027-02-18T17:00");
+  const [a, b] = await Promise.all([patient(), patient()]);
+  for (const state of [a, b]) {
+    assert.equal(state.tickets[0].status, "expired");
+    assert.equal(state.tickets[0].joinedAt, undefined);
+    assert.deepEqual(state.doctors[0].waiting, q.waiting);
+    assert.equal(turn(state.doctors[0], state.tickets[0]), null);
+  }
+  const latest = (await api("login", { password }, true)).doctors[0];
+  assert.deepEqual(latest.upcoming, []);
+  assert.equal(latest.audit.filter(e => e.action.startsWith("Expired booking")).length, 1);
+  assert.ok(!latest.audit.some(e => e.action.includes("joined the queue")));
+  const fresh = await patient("book", booking(q));
+  assert.equal(fresh.doctors[0].waiting.at(-1), 30);
+});
+
+test("An expired call cannot be acknowledged, skipped or restored. Confirmed consultations can finish", async t => {
+  const at = clinicClock(t, "2027-02-18T09:59");
+  const { setup, api, command, store } = harness();
+  const q = (await command(await setup(), "reset")).doctors[0];
+  const patient = actor(store, "patient"), doc = actor(store, "doctor");
+  const doctor = account();
+  await api("add-member", { ...doctor, kind: "doctor", assigned: q.code }, true);
+  await doc("login", doctor);
+  for (const slot of ["10:00", "11:00", "12:00"]) {
+    await patient("book", { ...booking(q, "Patient " + slot), visitDate: q.date, slot });
+  }
+  at("2027-02-18T10:59");
+  const first = (await doc("next", ref((await doc()).doctors[0]))).doctors[0];
+  assert.equal(first.served, 1);
+  at("2027-02-18T11:00");
+  await doc("respond", { ...ref(first), number: 1 }, 409);
+  await doc("skip", { ...ref(first), number: 1 }, 409);
+  const second = (await doc()).doctors[0];
+  assert.equal(second.served, null);
+  assert.equal(second.roster[0].deadline, undefined);
+  assert.equal(second.roster[0].status, "expired");
+  await doc("skip", { ...ref(second), number: 2 });
+  at("2027-02-18T12:00");
+  const third = (await doc()).doctors[0];
+  assert.equal(third.roster[1].status, "expired");
+  await doc("restore", { ...ref(third), number: 2 }, 409);
+  const called = (await doc("next", ref(third))).doctors[0];
+  await doc("respond", { ...ref(called), number: 3 });
+  at("2027-02-18T13:00");
+  const confirmed = (await doc()).doctors[0];
+  assert.equal(confirmed.served, 3);
+  const done = (await doc("finish", ref(confirmed))).doctors[0];
+  assert.equal(done.roster[2].status, "completed");
 });
 
 test("Only assigned staff, doctors and administration see scheduled visits", async (t) => {

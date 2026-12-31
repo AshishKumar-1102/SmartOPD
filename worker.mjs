@@ -1,4 +1,4 @@
-import { handleClinic, smsConfig, whatsappConfig, drainJobs,
+import { handleClinic, smsConfig, whatsappConfig, drainJobs, tick,
   googleCallback, googleCallbackPath, googleConfig } from "./lib/clinic.ts";
 import { openStore } from "./backend/d1.mjs";
 import { directoryCache } from "./backend/services.mjs";
@@ -39,6 +39,7 @@ export default {
   async scheduled(_event, env) {
     const store = await openStore(env.DB);
     store.config = deliverySettings(env, env.OPD_ORIGIN);
+    await tick(store);
     await Promise.all([drainJobs(store), store.clean(Math.floor(Date.now()/60000) - 1)]);
   },
   async fetch(request, env, ctx) {
@@ -52,7 +53,7 @@ export default {
     if (request.method !== "POST")
       return new Response(null, { status: 405, headers: { Allow: "POST" } });
     const defer = task => ctx.waitUntil(task);
-    return observe(env, defer, async signal => {
+    return observe(env, defer, async (signal, activity) => {
       const origin = request.headers.get("Origin");
       if (origin && origin !== url.origin) return error(403, "Invalid origin.");
       if (!env.DB) return error(503, "Clinic database is not configured.");
@@ -62,7 +63,7 @@ export default {
         limited.headers.set("Retry-After", "60");
         return limited;
       }
-      const store = withDeadline(await openStore(env.DB), signal);
+      const store = withDeadline(await openStore(env.DB), signal, activity);
       store.client = client;
       store.defer = defer;
       store.cache = directoryCache(env, defer);

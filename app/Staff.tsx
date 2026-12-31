@@ -34,6 +34,7 @@ import {
   DoctorPicker,
   Modal,
   number,
+  queueStatus,
   Receipt,
   type Run,
   type Tr,
@@ -198,13 +199,7 @@ export function Staff({
         <div className="ops-now row spread stack-sm">
           <div>
             <div className="row small">
-              {q.paused ? (
-                <>
-                  <CirclePause /> Queue paused
-                </>
-              ) : (
-                "Now serving"
-              )}
+              {q.paused && <CirclePause />} {queueStatus(q)}
             </div>
             <h2>
               {number(q.served)} {current?.name}
@@ -259,6 +254,7 @@ export function Staff({
                 "skipped",
                 "completed",
                 "cancelled",
+                "expired",
                 "all",
               ] as const
             ).map((status) => (
@@ -393,9 +389,11 @@ export function Staff({
                 Check in
               </button>
             )}
-          <Receipt visit={selectedVisit} t={english} q={q} />
-          <ShareVisit q={q} v={selectedVisit} />
-          <FeeEditor q={q} v={selectedVisit} run={run} busy={busy} />
+          {selectedVisit.status !== "expired" && <>
+            <Receipt visit={selectedVisit} t={english} q={q} />
+            <ShareVisit q={q} v={selectedVisit} />
+            <FeeEditor q={q} v={selectedVisit} run={run} busy={busy} />
+          </>}
         </Modal>
       )}
       {manage && (modal === "create" || modal === "edit") && (
@@ -543,7 +541,7 @@ export function Staff({
           </form>
         </Modal>
       )}
-      {modal === "skip" && selectedVisit && (
+      {modal === "skip" && selectedVisit && ["called", "waiting"].includes(selectedVisit.status) && (
         <Modal
           title={"Skip " + number(selectedVisit.number) + "?"}
           close={close}
@@ -585,13 +583,7 @@ export function Display({
       </p>
       <Delay q={q} />
       <div className="display-label">
-        {offline
-          ? "Reconnecting…"
-          : q.paused
-            ? "Queue paused"
-            : q.served
-              ? "Now serving"
-              : "Waiting for next call"}
+        {offline ? "Reconnecting…" : queueStatus(q)}
       </div>
       <div className="xl" key={q.served} aria-live="polite">
         {number(q.served)}

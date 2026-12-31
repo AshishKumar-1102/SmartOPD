@@ -5,6 +5,7 @@ import {
 import type { Queue, Visit, Store } from "./clinic";
 import type { googleConfig } from "./google.ts";
 import { waitingTurn } from "./turn.ts";
+import { slotExpired } from "./schedule.ts";
 import { providerFetch } from "../backend/services.mjs";
 export type Subscription = PushSubscription;
 export type Settings = {
@@ -362,7 +363,8 @@ export async function drainJobs(store: Store) {
     const events: ReturnType<typeof deliveryEvents> = [];
     for (const event of job.events) {
       const visit = visits.get(event.key);
-      if (!visit || ["cancelled", "completed", "skipped"].includes(visit.status)) continue;
+      if (!visit || ["cancelled", "completed", "skipped", "expired"].includes(visit.status) ||
+          slotExpired(visit, Date.now())) continue;
       if (!event.sms) {
         if (event.kind !== "booked" && current.get(event.key) !== event.kind) continue;
         if (event.twoAhead && current.get(event.key) !== "two") continue;

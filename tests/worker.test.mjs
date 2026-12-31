@@ -225,8 +225,15 @@ test("D1 preserves simultaneous bookings and private reports across a Worker res
     await success(await site.post(upload, retryHeaders, bytes));
     await success(await site.post(upload, retryHeaders, bytes));
     assert.equal((await site.post(upload, retryHeaders, bytes.subarray(0, 100))).status, 409);
-    const reserved = await site.post({ ...book, ...scheduled });
-    assert.equal((await success(reserved)).tickets[0].status, "scheduled");
+    const attempts = await Promise.all([0, 1, 2].map(i =>
+      site.post({ ...book, ...scheduled, name: "Scheduled " + i, key: key() })));
+    assert.deepEqual(attempts.map(res => res.status).sort(), [200, 409, 409]);
+    const reserved = attempts.find(res => res.ok);
+    for (const rejected of attempts.filter(res => !res.ok))
+      assert.match((await rejected.json()).error, /time slot is full/);
+    const ticket = (await success(reserved)).tickets[0];
+    assert.equal(ticket.status, "scheduled");
+    scheduled.key = ticket.key;
     scheduledCookie = reserved.headers.get("set-cookie").split(";")[0];
     await success(await site.post({ ...upload, ...scheduled }, { cookie: scheduledCookie }, bytes.subarray(0, 100)));
   } finally {

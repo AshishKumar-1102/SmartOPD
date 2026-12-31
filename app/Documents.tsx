@@ -441,6 +441,10 @@ export function Scanner({
         );
         return false;
       }
+      if (visit.status === "expired") {
+        set("Token expired. A new booking is required.");
+        return false;
+      }
       busy.current = true;
       const ok = await run("check-in", {
         code: doc.code,

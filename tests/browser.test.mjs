@@ -14,7 +14,8 @@ async function portalBrowser(t, port = 0, bindings = {}, outboundService) {
   t.after(() => worker.dispose());
   const browser = await chromium.launch({ channel: process.env.CHROME_CHANNEL || "chrome" });
   t.after(() => browser.close());
-  const page = await browser.newPage({ viewport: { width: 360, height: 800 } });
+  const context = await browser.newContext({ viewport: { width: 360, height: 800 } });
+  const page = await context.newPage();
   page.setDefaultTimeout(8000);
   return { page, url: (await worker.url).origin };
 }
@@ -83,6 +84,98 @@ test("Google OAuth returns to the correct portal with strict cookies and clears 
     assert.equal(page.url(), callback);
   }
   assert.deepEqual(exchanges, ["test-doctor", "test-staff"]);
+});
+
+test("Direct portal links show the sign-out prompt until the active browser session ends", async t => {
+  const { page, url } = await portalBrowser(t);
+  // Use the legacy account endpoint to create a real login in the temporary Worker.
+  const response = await page.request.post(url + "/api/clinic", {
+    headers: { "X-OPD": "1" },
+    data: { action: "register", portal: "patient", email: "role-test@example.test",
+      name: "Role Example", password: "test-browser-only" },
+  });
+  assert.equal((await response.json()).me.role, "patient");
+  for (const portal of ["doctor", "admin", "staff"]) {
+    await page.goto(url + "/#" + portal);
+    await page.getByRole("heading", { name: "Patient is signed in" }).waitFor();
+    assert.equal(await page.locator("input[type=password]").count(), 0);
+  }
+  await page.getByRole("button", { name: "Sign out of Patient" }).click();
+  await page.getByRole("button", { name: /Already registered/ }).waitFor();
+  assert.equal((await (await page.request.post(url + "/api/clinic", {
+    headers: { "X-OPD": "1" }, data: { action: "read", portal: "patient" },
+  })).json()).me, undefined);
+});
+
+test("A selected slot closes on the server clock between polls. Full slots and expired tokens cannot be used", async t => {
+  const { page, url } = await portalBrowser(t);
+  const current = await (await page.request.post(url + "/api/clinic", {
+    headers: { "X-OPD": "1" }, data: { action: "read", portal: "patient" },
+  })).json();
+  const q = current.doctors[0];
+  const start = Date.parse(q.date + "T10:00:00+05:30");
+  for (const doctor of current.doctors) doctor.clock = start - 3000;
+  q.fullSlots = [q.date + " 11:00"];
+  const requests = [];
+  await page.route("**/api/clinic", async route => {
+    const body = route.request().postDataJSON();
+    requests.push(body.action);
+    await route.fulfill({ json: current });
+  });
+  // The device and the test server deliberately disagree about the time.
+  await page.clock.install({ time: new Date("2030-01-01T00:00:00Z") });
+  await page.clock.pauseAt(new Date("2030-01-01T00:00:10Z"));
+  await page.goto(url + "/#join/" + q.code);
+  const slot = page.locator("select[name=slot]");
+  const regular = page.locator("button[value=regular]");
+  await slot.waitFor();
+  assert.equal(await slot.locator('option[value="09:00"]').isDisabled(), true);
+  assert.equal(await slot.locator('option[value="11:00"]').isDisabled(), true);
+  await slot.selectOption("10:00");
+  assert.equal(await regular.isEnabled(), true);
+  await page.clock.fastForward(3001);
+  await page.getByText(/This time is no longer available/).waitFor();
+  assert.equal(await regular.isDisabled(), true);
+  assert.equal(await slot.locator('option[value="10:00"]').isDisabled(), true);
+  assert.equal(await page.locator("button[value=emergency]").isEnabled(), true);
+  await slot.selectOption("12:00");
+  assert.equal(await regular.isEnabled(), true);
+  current.tickets = [{ status: "expired", owned: true, code: q.code, key: "b".repeat(32),
+    name: "Demo Expired", number: 29, time: start - 10000, slot: "10:00", visitDate: q.date }];
+  await page.goto(url + "/#tokens");
+  await page.getByText("Token expired", { exact: true }).waitFor();
+  assert.equal(await page.getByRole("button", { name: "Track", exact: true }).count(), 0);
+  assert.ok(requests.every(action => action === "read"));
+});
+
+test("Emergency confirmation and cancellation update both patient and TV tabs", async t => {
+  const { page, url } = await portalBrowser(t);
+  const display = await page.context().newPage();
+  display.setDefaultTimeout(8000);
+  await display.goto(url + "/#display/DOC101");
+  await display.getByText("#025", { exact: true }).waitFor();
+  await page.goto(url + "/#join/DOC101");
+  await page.locator("input[name=name]").fill("Urgent Example");
+  await page.locator("input[name=phone]").fill("9876543210");
+  await page.locator("input[name=age]").fill("32");
+  await page.locator("select[name=gender]").selectOption("Other");
+  await page.locator("button[value=emergency]").click();
+  await page.getByRole("button", { name: "Confirm emergency" }).click();
+  await page.getByRole("heading", { name: "Your token" }).waitFor();
+  await display.getByText("#029", { exact: true }).waitFor();
+  const compare = async first => {
+    assert.equal(await display.locator(".xl").textContent(), await page.locator(".big-number").textContent());
+    const tv = await display.locator(".display .row b").allTextContents();
+    assert.equal(tv[0], first);
+    assert.deepEqual(await page.locator(".chips span").allTextContents(), tv.slice(0, 4));
+    assert.doesNotMatch(await display.locator("body").textContent(), /Urgent Example|9876543210/);
+  };
+  await compare("#029");
+  await page.getByRole("button", { name: "Cancel token", exact: true }).click();
+  await page.getByRole("button", { name: "Yes, cancel token" }).click();
+  await page.locator("button[value=regular]").waitFor();
+  await display.getByText("#029", { exact: true }).waitFor({ state: "hidden" });
+  await compare("#025");
 });
 
 test("Mobile booking, SMS consent, search, WebP preview and full report", async t => {
@@ -164,7 +257,7 @@ test("Mobile booking, SMS consent, search, WebP preview and full report", async 
   assert.equal(requests.some(u => /\/chunks\/(jsQR|es)-/.test(u)), false);
   // Simulate a conflicting staff change without creating an administrator.
   // This fixture exists only in this browser page. The Worker tests separately
-  // exercise authorization and optimistic concurrency against the real API.
+  // exercise authorization and concurrent writes against the real API.
   const current = await (await page.request.post(url + "/api/clinic", {
     headers: { "X-OPD": "1" }, data: { action: "read", portal: "display" },
   })).json();
@@ -183,8 +276,12 @@ test("Mobile booking, SMS consent, search, WebP preview and full report", async 
   });
   await page.goto(url + "/#staff");
   const pause = page.getByRole("button", { name: "Pause", exact: true });
+  const sent = page.waitForRequest(req => req.url().endsWith("/api/clinic") &&
+    req.postDataJSON()?.action === "pause");
   await pause.click();
-  await page.getByRole("button", { name: "Resume", exact: true }).waitFor();
+  await sent;
+  assert.equal(await pause.isDisabled(), true);
+  assert.equal(await page.getByRole("button", { name: "Resume", exact: true }).count(), 0);
   rejectChange();
   await pause.waitFor();
   await page.getByText("Queue changed").first().waitFor();

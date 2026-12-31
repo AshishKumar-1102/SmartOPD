@@ -180,6 +180,37 @@ test("Circuit opens after repeated failures, OTLP excludes secrets and timeouts 
   assert.equal(p95([...Array(19).fill(10), 999]), 10);
 });
 
+test("Request logs distinguish booking, cancellation and emergency outcomes without patient details", async t => {
+  const db = openStore(":memory:");
+  t.after(() => db.close());
+  const logged = t.mock.method(console, "log", () => {});
+  const send = body => observe({}, () => {}, (signal, activity) =>
+    handleClinic(request(body), withDeadline(db, signal, activity)));
+  const q = (await (await send(read)).json()).doctors[0];
+  const visitDate = new Date(Date.parse(q.date) + 86400000).toISOString().slice(0, 10);
+  const input = { ...book(q), visitDate, slot: "12:00" };
+  const cancel = { ...input, action: "cancel" };
+  for (const [body, flow, status, reason] of [
+    [input, "booking", 200],
+    [{ ...input, key: key() }, "booking", 409, "slot_taken"],
+    [cancel, "cancellation", 200],
+    [cancel, "cancellation", 409, "not_cancellable"],
+    [{ ...input, key: key(), emergency: true }, "emergency", 400, "immediate_only"],
+    [{ ...book(q), emergency: true }, "emergency", 200],
+  ]) {
+    const result = await send(body);
+    const raw = logged.mock.calls.at(-1).arguments[0], entry = JSON.parse(raw);
+    assert.equal(entry.event, "clinic_api");
+    assert.equal(entry.traceId, result.headers.get("X-Request-Id"));
+    assert.equal(entry.status, status);
+    assert.equal(entry.flow, flow);
+    assert.equal(entry.outcome, status === 200 ? "success" : "rejected");
+    assert.equal(entry.reason, reason);
+    for (const secret of [body.name, body.phone, body.key, body.round, body.code])
+      assert.ok(!raw.includes(secret));
+  }
+});
+
 test("Release checks reject missing chunks, roll back failures and protect newer releases", async () => {
   const version = key(), previous = key();
   const request = async url => url.endsWith("clinic")

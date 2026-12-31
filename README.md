@@ -43,6 +43,8 @@ On a fresh installation the first administrator is locked until the owner sets t
 
 SmartOPD opens on **Choose your role**. Private tracking codes, clinic QR codes, TV and notification links open the matching view directly.
 
+Only one role can be signed in per browser profile, including across tabs. Sign out before opening another portal. A direct link to another portal offers a sign-out button. The anonymous **Queue display** stays available. To demonstrate Doctor and Staff at the same time, use separate browser profiles. The first time you use this version, sign in again because it replaces the old role-specific session cookies. Anonymous patient bookings keep their existing device cookie.
+
 - **Patient** requires no login. Search or select a hospital, choose a doctor, then enter a name, a 10-digit Indian mobile number, age in years (0 to 120) and gender. Choose **Book token** for routine visits or **Book emergency token** to request priority. This demo cannot summon an ambulance. Never wait for a token during an emergency.
 - **Staff** manages walk-ins, check-ins, fees and queues at the hospital assigned by the administrator. Existing staff accounts default to City Care Polyclinic.
 - **Doctor** can consult on the assigned queue. The roster includes names, age, gender, priority and clinical documents. It omits phone numbers and private tracking codes.
@@ -95,9 +97,9 @@ Use only fictional data and trusted sample files. This is a demonstration. Never
 
 ### Patient
 
-Choose **Join now** for the live queue, or use **Visit date** and **Preferred time slot** on the same booking form. This demo offers one-hour windows every day from 9 AM to 5 PM IST, up to 14 days ahead. Each window has one place per full consultation that fits in an hour, with a minimum of one. The server checks availability when you book. Emergency requests and reception walk-ins always join immediately.
+Choose **Join now** for the live queue, or use **Visit date** and **Preferred time slot** on the same booking form. This demo offers one-hour windows every day from 9 AM to 5 PM IST, up to 14 days ahead. Each doctor accepts one scheduled booking per window. The booking button and server close that slot when it fills or starts. Cancelling before the start frees the slot. If two requests arrive together, only the first committed booking succeeds. Join now, emergency requests and walk-ins enter the live queue without reserving a slot.
 
-A scheduled token appears in **My tokens** and in the assigned team's **Scheduled visits**. You can cancel before the window opens to free the place. The token enters the live queue on the first update at or after the window starts. The doctor may see you later depending on the live queue. Token numbers identify a visit for a particular doctor and date, so the calling order can differ from the numbers. Daily rollover and resets preserve reservations that have yet to start.
+A scheduled token appears in **My tokens** and the assigned team's **Scheduled visits**. For a 10–11 AM booking, the token joins the live queue at 10 AM and expires at 11 AM IST if still waiting, skipped, missed or called without confirmation. A queue pause does not extend the slot. A confirmed consultation or an onward service can finish normally. Expired tokens cannot be checked in or re-queued. Book a new token if needed. Daily rollover and resets preserve reservations that have yet to start.
 
 1. Book in a private browser. The **My tokens** page uses a private browser cookie to retrieve bookings and history for up to 90 days from the last booking. Save your private tracking code. Anyone with it can track, hold, acknowledge or cancel that visit. The code cannot unlock reports or history.
 2. Use **Install app** in the footer. If there is no browser prompt, use Install from your browser menu or Share → Add to Home Screen on iPhone. Launch the installed app and choose **Enable alerts**. Accept the browser permission. Use the same device and browser throughout a visit.
@@ -113,14 +115,14 @@ A scheduled token appears in **My tokens** and in the assigned team's **Schedule
 - Open the ticket icon on a row to assign priority, correct details, record the fee or share a private tracking link. The **Emergency review** alert lists requests across rooms. Open one and choose a priority to confirm or change it. Confirmed emergencies go first, then patient emergency requests, then other priorities. Senior citizen and pregnancy priorities keep their relative order. The current consultation is never interrupted. Only team screens show the clinical priority reason. A patient sees their own request while it awaits review.
 - Select Cash, UPI or Pending and enter a whole-rupee amount. Print a receipt for a confirmed payment or a statement for Pending. This is a record only. No payment gateway is involved. WhatsApp, SMS and email buttons prepare a draft for the operator. Confirm the recipient before sending. These manual controls are separate from the optional WhatsApp reminder.
 - **Service queues** lists Blood Test, ECG, X-Ray and Pharmacy within the selected doctor’s queue. Call and finish each patient in order. The original token stays with them.
-- **Daily analytics** excludes demonstration visits and counts wait from queue entry to first call. The hourly chart includes visits booked today for another date. Resetting a queue clears its daily figures. **Audit log** searches recent changes by operator, queue, token or action. It displays up to 200 matching events from a bounded rolling log. It is not a regulatory audit archive.
+- **Daily analytics** excludes demonstration visits and counts wait from queue entry to first call. The hourly chart includes visits booked today for another date. Resetting a queue clears its daily figures. Staff and administrators can search **Audit log** by operator, queue, token or action. It records bookings, cancellations, automatic expiry, emergency requests and priority decisions. Staff see their own hospital. Each queue retains up to 2,000 events and carries the latest 1,000 through a reset or day change.
 
 ### Doctor
 
 - Expand **Review reports before arrival** to see patients with attachments in your waiting list and upcoming appointments. Check the name, visit date and token number. Choose a file to preview an image, open a PDF or download a copy.
 - **Visit details** shows attachments and priority before calling. Select the 15-minute break or 20-minute delay to adjust patient estimates and the TV banner. Tap the selected control again to clear the delay. Updates reach open clients on the next refresh.
 - Each new call waits two minutes by default, recalls twice, then moves to Missed after one further interval. Set the interval to 1–30 minutes. Confirm arrival or save the summary to stop it. Pause suspends the timer. Use **Re-queue** to restore a missed token to the end. The sample consultation already on screen has no deadline until a new call or recall.
-- The desktop server checks timers every five seconds. Hosted timers advance on clinic requests. Leave the staff, doctor or display tab active for timely automatic recalls. Closing every clinic screen can defer the next check.
+- The desktop server checks timers every five seconds. The hosted Worker runs a minute timer. Both also apply due changes before serving queue data or processing a queue action. The patient, doctor, staff, administration and TV screens share the same queue status and order. Separate devices can take until the next five-second poll to show a change.
 - Open **Reports, prescription & routing**. Save diagnosis, medicines, dosage, notes and follow-up date before finishing. Download the PDF or print it. To send the same token onward select the destination and **Finish & route**.
 
 ### SMS to the booking number
@@ -176,7 +178,7 @@ The first local start creates private Web Push keys in data/push.json. Keep thes
 - Use **Walk-in** to issue a receipt at the desk. Print it or copy its code. In another browser on this computer, open **My tokens** and choose **Use tracking code**.
 - **Skip** removes a waiting or called patient from the line. **Skipped** lets you put them back at the end. **Pause** stops new bookings and new calls. **Queue display** opens a separate board showing only token numbers and doctor details.
 - In **Administration → Hospital queues**, **Settings** changes a doctor's room, consultation length and early alert threshold. **Add doctor or hospital** creates an independent queue. **Reset queue** permanently clears today's visits for that doctor after you type the queue code.
-- Click **Sign out** when done. Use the patient portal only on a private device. A role choice on its own does not end another person’s active session.
+- Click **Sign out** when done. Use the patient portal only on a private device.
 
 The starter doctors have fictional visits on first launch. Clear them with **Reset queue** for each doctor if you want an empty demonstration. Numbering restarts at #001 if the day has no remaining reservations. The queue rolls over on the first request after midnight India time. The estimate counts a full consultation for each patient ahead, including the one currently being seen. It is approximate.
 
@@ -250,6 +252,8 @@ Set these values through Worker secrets or the Node process environment. The loc
 | `OPD_DATA_DIR` | Optional private desktop data folder, outside the public web directory. Defaults to `data/`. |
 
 ### Monitoring, backups and releases
+
+To investigate a rejected booking or cancellation, find the response's `X-Request-Id` in the browser Network panel and match it to `traceId` in the desktop terminal or Workers Logs. The `clinic_api` entry includes the flow (booking, walk-in, cancellation, emergency or priority review), outcome, HTTP status and, where available, a reason such as `slot_taken`, `slot_closed`, `token_expired` or `not_cancellable`. These request logs omit patient details and private codes. The portal audit log records committed changes only.
 
 API handlers have a ten-second deadline. The browser allows 12 seconds for ordinary calls and 30 seconds for reports. After a timeout, refresh to confirm the outcome before repeating a change. A write already in progress may have committed.
 

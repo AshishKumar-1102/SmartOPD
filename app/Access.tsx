@@ -25,6 +25,7 @@ import {
   ScheduledVisits,
   Modal,
   number,
+  queueStatus,
   type Run,
   type Tr,
 } from "./controls";
@@ -899,7 +900,7 @@ export function DoctorDesk({
       <div className="doctor-grid">
         <section className="card consult">
           <span className="kicker">
-            {q.paused ? "Queue paused" : "In consultation"}
+            {queueStatus(q)}
           </span>
           <h1 key={q.served}>{number(q.served)}</h1>
           <h2 className="wrap">{current?.name || "No active patient"}</h2>
@@ -1015,7 +1016,7 @@ export function DoctorDesk({
             ))}
         </details>
       )}
-      {skip && (
+      {skip && list.some(v => v.number === skip && ["called", "waiting"].includes(v.status)) && (
         <Modal
           title={"Skip " + number(skip) + "?"}
           close={() => setSkip(undefined)}

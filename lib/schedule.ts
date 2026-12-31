@@ -35,6 +35,14 @@ export function visitLabel(day: string, slot?: string, hi = false) {
   );
   return date + (slot ? " · " + slotLabel(slot) + " IST" : "");
 }
-export function slotCapacity(minutes: number) {
-  return Math.max(1, Math.floor(60 / minutes));
+// Slots are half-open one-hour windows. Once a consultation is confirmed
+// it can finish normally, even if the next slot has started.
+export function slotExpired(
+  visit: { visitDate?: string; slot?: string; status: string; responded?: number },
+  now: number,
+) {
+  return !!visit.visitDate && !!visit.slot &&
+    (["scheduled", "waiting", "skipped", "missed"].includes(visit.status) ||
+      (visit.status === "called" && !visit.responded)) &&
+    now >= startTime(visit.visitDate, visit.slot) + 3600000;
 }

@@ -193,12 +193,12 @@ const server = createServer({ requestTimeout: 30000, headersTimeout: 10000 }, as
         body: Buffer.concat(chunks),
         headers: req.headers,
       });
-      const response = await observe(process.env, store.defer, signal => {
+      const response = await observe(process.env, store.defer, (signal, activity) => {
         const window = Math.floor(Date.now()/60000);
         if (minute !== window) { hits = 0; minute = window; }
         if (++hits > 600) return Response.json({ error: "Please wait a minute." },
           { status: 429, headers: { "Retry-After": "60" } });
-        return handleClinic(request, withDeadline(store, signal), true);
+        return handleClinic(request, withDeadline(store, signal, activity), true);
       });
       res.writeHead(response.status, Object.fromEntries(response.headers));
       res.end(Buffer.from(await response.arrayBuffer()));

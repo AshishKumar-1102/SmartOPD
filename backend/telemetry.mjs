@@ -37,11 +37,12 @@ async function exportTrace(env, entry) {
 
 export async function observe(env, defer, run, timeoutMs = 10000) {
   const started = Date.now(), traceId = randomId();
+  const activity = {};
   const abort = new AbortController();
   let timer, response;
   try {
     response = await Promise.race([
-      run(abort.signal),
+      run(abort.signal, activity),
       new Promise(resolve => {
         timer = setTimeout(() => {
           abort.abort();
@@ -59,6 +60,11 @@ export async function observe(env, defer, run, timeoutMs = 10000) {
   if (durations.length > 256) durations.shift();
   const entry = { event: "clinic_api", started, traceId, status: response.status,
     durationMs, instanceP95Ms: p95(durations), samples: durations.length };
+  if (activity.flow) {
+    entry.flow = activity.flow;
+    entry.outcome = response.ok ? "success" : response.status >= 500 ? "error" : "rejected";
+    entry.reason = activity.reason;
+  }
   console.log(JSON.stringify(entry));
   response.headers.set("X-Request-Id", traceId);
   response.headers.set("Cache-Control", "private, no-store");
@@ -69,9 +75,10 @@ export async function observe(env, defer, run, timeoutMs = 10000) {
   return response;
 }
 
-export function withDeadline(store, signal) {
+export function withDeadline(store, signal, activity) {
   return {
     ...store,
+    activity,
     commit(...args) {
       signal.throwIfAborted();
       return store.commit(...args);
